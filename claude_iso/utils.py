@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - 无 psutil 时自动降级
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# 常见 Windows TimeZoneKeyName 到 IANA 时区的映射，用于启动前时区一致性提示
+# 常见 Windows TimeZoneKeyName 到 IANA 时区的映射，用于启动前时区一致性提示与门禁
 WINDOWS_TZ_TO_IANA: dict[str, str] = {
     "China Standard Time": "Asia/Shanghai",
     "Taipei Standard Time": "Asia/Taipei",
@@ -28,6 +28,7 @@ WINDOWS_TZ_TO_IANA: dict[str, str] = {
     "Tokyo Standard Time": "Asia/Tokyo",
     "Korea Standard Time": "Asia/Seoul",
     "Pacific Standard Time": "America/Los_Angeles",
+    "US Mountain Standard Time": "America/Phoenix",
     "Mountain Standard Time": "America/Denver",
     "Central Standard Time": "America/Chicago",
     "Eastern Standard Time": "America/New_York",
@@ -38,6 +39,58 @@ WINDOWS_TZ_TO_IANA: dict[str, str] = {
     "AUS Eastern Standard Time": "Australia/Sydney",
     "UTC": "UTC",
 }
+
+# IANA 时区 -> (Windows TimeZoneKeyName, Windows 设置中文显示名)
+IANA_TO_WINDOWS_TZ: dict[str, tuple[str, str]] = {
+    "asia/shanghai": ("China Standard Time", "(UTC+08:00) 北京，重庆，香港特别行政区，乌鲁木齐"),
+    "asia/chongqing": ("China Standard Time", "(UTC+08:00) 北京，重庆，香港特别行政区，乌鲁木齐"),
+    "asia/hong_kong": ("China Standard Time", "(UTC+08:00) 北京，重庆，香港特别行政区，乌鲁木齐"),
+    "asia/taipei": ("Taipei Standard Time", "(UTC+08:00) 台北"),
+    "asia/singapore": ("Singapore Standard Time", "(UTC+08:00) 吉隆坡，新加坡"),
+    "asia/tokyo": ("Tokyo Standard Time", "(UTC+09:00) 大阪，札幌，东京"),
+    "asia/seoul": ("Korea Standard Time", "(UTC+09:00) 首尔"),
+    "america/los_angeles": ("Pacific Standard Time", "(UTC-08:00) 太平洋时间 (美国和加拿大)"),
+    "america/vancouver": ("Pacific Standard Time", "(UTC-08:00) 太平洋时间 (美国和加拿大)"),
+    "america/phoenix": ("US Mountain Standard Time", "(UTC-07:00) 亚利桑那"),
+    "america/denver": ("Mountain Standard Time", "(UTC-07:00) 山地时间 (美国和加拿大)"),
+    "america/chicago": ("Central Standard Time", "(UTC-06:00) 中部时间 (美国和加拿大)"),
+    "america/new_york": ("Eastern Standard Time", "(UTC-05:00) 东部时间 (美国和加拿大)"),
+    "america/toronto": ("Eastern Standard Time", "(UTC-05:00) 东部时间 (美国和加拿大)"),
+    "america/detroit": ("Eastern Standard Time", "(UTC-05:00) 东部时间 (美国和加拿大)"),
+    "europe/london": ("GMT Standard Time", "(UTC+00:00) 都柏林，爱丁堡，里斯本，伦敦"),
+    "europe/dublin": ("GMT Standard Time", "(UTC+00:00) 都柏林，爱丁堡，里斯本，伦敦"),
+    "europe/berlin": ("W. Europe Standard Time", "(UTC+01:00) 阿姆斯特丹，柏林，伯尔尼，罗马，斯德哥尔摩，维也纳"),
+    "europe/amsterdam": ("W. Europe Standard Time", "(UTC+01:00) 阿姆斯特丹，柏林，伯尔尼，罗马，斯德哥尔摩，维也纳"),
+    "europe/zurich": ("W. Europe Standard Time", "(UTC+01:00) 阿姆斯特丹，柏林，伯尔尼，罗马，斯德哥尔摩，维也纳"),
+    "europe/paris": ("Romance Standard Time", "(UTC+01:00) 布鲁塞尔，哥本哈根，马德里，巴黎"),
+    "europe/budapest": ("Central Europe Standard Time", "(UTC+01:00) 贝尔格莱德，布拉迪斯拉发，布达佩斯，卢布尔雅那，布拉格"),
+    "australia/sydney": ("AUS Eastern Standard Time", "(UTC+10:00) 堪培拉，墨尔本，悉尼"),
+    "utc": ("UTC", "(UTC) 协调世界时"),
+    "etc/utc": ("UTC", "(UTC) 协调世界时"),
+}
+
+# 常见出口国家码 -> 默认 (浏览器语言, 系统 Locale)，用于自动锁定时同步对齐语言
+COUNTRY_TO_LANGUAGE: dict[str, tuple[str, str]] = {
+    "US": ("en-US", "en_US.UTF-8"),
+    "GB": ("en-GB", "en_GB.UTF-8"),
+    "UK": ("en-GB", "en_GB.UTF-8"),
+    "JP": ("ja-JP", "ja_JP.UTF-8"),
+    "DE": ("de-DE", "de_DE.UTF-8"),
+    "FR": ("fr-FR", "fr_FR.UTF-8"),
+    "KR": ("ko-KR", "ko_KR.UTF-8"),
+    "SG": ("en-SG", "en_SG.UTF-8"),
+    "AU": ("en-AU", "en_AU.UTF-8"),
+    "CA": ("en-CA", "en_CA.UTF-8"),
+    "TW": ("zh-TW", "zh_TW.UTF-8"),
+    "HK": ("zh-HK", "zh_HK.UTF-8"),
+    "NL": ("nl-NL", "nl_NL.UTF-8"),
+}
+
+
+def language_for_country(country_code: str | None) -> tuple[str, str] | None:
+    """根据国家码返回建议的 (language, locale)。"""
+    code = (country_code or "").strip().upper()
+    return COUNTRY_TO_LANGUAGE.get(code)
 
 
 class LauncherError(RuntimeError):
@@ -214,6 +267,98 @@ def get_windows_timezone_iana() -> tuple[str | None, str | None]:
         return None, None
 
 
+def resolve_windows_tz_for_iana(iana_tz: str) -> tuple[str | None, str]:
+    """根据 IANA 时区名返回 (Windows TimeZoneKeyName, 中文友好显示名)。"""
+    key = (iana_tz or "").strip().lower()
+    if key in IANA_TO_WINDOWS_TZ:
+        return IANA_TO_WINDOWS_TZ[key]
+    return None, iana_tz or ""
+
+
+def is_windows_tz_matching(target_iana: str) -> dict[str, Any]:
+    """校验当前 Windows 系统时区是否与账号目标 IANA 时区一致（用于 Desktop 硬门禁）。"""
+    win_tz, mapped_iana = get_windows_timezone_iana()
+    expected_win_tz, expected_zh = resolve_windows_tz_for_iana(target_iana)
+    target_norm = (target_iana or "").strip().lower()
+
+    if os.name != "nt":
+        matched = not mapped_iana or mapped_iana.lower() == target_norm
+    elif expected_win_tz and win_tz:
+        matched = win_tz.strip().lower() == expected_win_tz.lower()
+    elif mapped_iana:
+        matched = mapped_iana.strip().lower() == target_norm
+    else:
+        matched = False
+
+    is_china = bool(win_tz and win_tz.strip().lower() == "china standard time")
+    return {
+        "ok": matched,
+        "current_win_tz": win_tz or "",
+        "current_iana": mapped_iana or "",
+        "target_iana": target_iana,
+        "target_win_tz": expected_win_tz or "",
+        "target_zh_label": expected_zh or target_iana,
+        "is_host_china": is_china,
+        "command": f'tzutil /s "{expected_win_tz}"' if expected_win_tz else "",
+    }
+
+
+def set_windows_timezone_elevated(win_tz_id: str) -> dict[str, Any]:
+    """通过 Windows 原生 tzutil 切换本机系统时区（仅允许白名单时区 ID，必要时弹出 UAC）。"""
+    if os.name != "nt":
+        raise LauncherError("仅支持在 Windows 上自动切换系统时区。")
+
+    allowed = set(WINDOWS_TZ_TO_IANA.keys()) | {v[0] for v in IANA_TO_WINDOWS_TZ.values()}
+    tz_clean = (win_tz_id or "").strip()
+    if tz_clean not in allowed:
+        raise LauncherError(f"不支持或未收录的 Windows 时区 ID：{tz_clean!r}")
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    direct = subprocess.run(
+        ["tzutil", "/s", tz_clean],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=6,
+        creationflags=creationflags,
+    )
+    if direct.returncode != 0:
+        ret = int(
+            ctypes.windll.shell32.ShellExecuteW(
+                None,
+                "runas",
+                "tzutil.exe",
+                f'/s "{tz_clean}"',
+                None,
+                0,
+            )
+        )
+        if ret <= 32:
+            raise LauncherError("已取消或未能获取管理员权限，请点击「打开 Windows 时区设置」手动修改。")
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur_win, _ = get_windows_timezone_iana()
+            if cur_win and cur_win.strip().lower() == tz_clean.lower():
+                break
+            time.sleep(0.25)
+
+    cur_win, cur_iana = get_windows_timezone_iana()
+    ok = bool(cur_win and cur_win.strip().lower() == tz_clean.lower())
+    return {
+        "ok": ok,
+        "current_win_tz": cur_win or "",
+        "current_iana": cur_iana or "",
+        "target_win_tz": tz_clean,
+    }
+
+
+def open_windows_timezone_settings() -> None:
+    """打开 Windows 系统「日期和时间 / 时区」设置页。"""
+    if os.name != "nt":
+        raise LauncherError("仅支持在 Windows 上打开系统时区设置。")
+    os.startfile("ms-settings:dateandtime")  # type: ignore[attr-defined]
+
+
 def detect_local_system_proxy() -> dict[str, Any]:
     """自动探测本机当前活跃的本地代理（优先 Windows 系统代理注册表，其次常见本地端口）。"""
     if os.name == "nt":
@@ -250,7 +395,7 @@ def detect_local_system_proxy() -> dict[str, Any]:
                                 "host": host.strip() or "127.0.0.1",
                                 "port": port,
                                 "source": "Windows 系统代理",
-                                "reachable": is_tcp_port_open(host.strip() or "127.0.0.1", port, timeout=0.25),
+                                "reachable": is_tcp_port_open(host.strip() or "127.0.0.1", port, timeout=0.06),
                             }
         except Exception:
             pass
@@ -262,7 +407,7 @@ def detect_local_system_proxy() -> dict[str, Any]:
         (10808, "V2Ray / Sing-box"),
         (10809, "V2Ray HTTP"),
     ):
-        if is_tcp_port_open("127.0.0.1", port, timeout=0.2):
+        if is_tcp_port_open("127.0.0.1", port, timeout=0.05):
             return {
                 "ok": True,
                 "scheme": "http",

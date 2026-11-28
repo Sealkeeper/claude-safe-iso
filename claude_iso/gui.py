@@ -12,15 +12,27 @@ from typing import Any, Callable
 import yaml
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWebChannel import QWebChannel
-from PySide6.QtWebEngineCore import QWebEnginePage
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QLabel,
+    QMainWindow,
+    QMenu,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
 
 from . import __version__
 from .cdp_guard import get_cdp_guard_status, stop_cdp_timezone_guard
 from .clash_import import (
     discover_clash_verge_profiles,
+    get_clash_verge_dir,
     import_clash_node_to_account,
     mask_server_hint,
     remove_relay_fallback,
@@ -65,7 +77,19 @@ from .sandboxie import (
     render_sandboxie_section,
     terminate_sandboxie_box,
 )
-from .utils import PROJECT_ROOT, LauncherError, StateStore, detect_local_system_proxy, now_iso, terminate_pid
+from .updater import check_for_updates, perform_one_click_update
+from .utils import (
+    PROJECT_ROOT,
+    LauncherError,
+    StateStore,
+    detect_local_system_proxy,
+    is_windows_tz_matching,
+    language_for_country,
+    now_iso,
+    open_windows_timezone_settings,
+    set_windows_timezone_elevated,
+    terminate_pid,
+)
 from .verifier import check_timezone_status, check_windows_timezone_notice, verify_account_egress
 
 UI_DIR = Path(__file__).resolve().parent / "ui"
@@ -157,6 +181,7 @@ class DesktopBridge(QObject):
     """PySide6 ↔ Web UI 双向桥接对象（零开放端口，纯本地 QWebChannel 通信）。"""
 
     stateUpdated = Signal(str)
+    configChanged = Signal()
     logAppended = Signal(str)
     actionFinished = Signal(str)
 
@@ -173,8 +198,12 @@ class DesktopBridge(QObject):
         self._secrets_path_override = secrets_path
         self._workers: set[TaskWorker] = set()
         self._audit_busy = False
+        self._is_shutdown = False
+        self._auto_monitor = auto_monitor
         self._audits_by_id: dict[str, AccountAudit] = {}
         self._audited_at: str = "-"
+        self._detected_cache: dict[str, dict[str, Any]] | None = None
+        self._secrets_cache: tuple[float, dict[str, str]] | None = None
 
         self._ensure_initial_config()
         self.app_cfg = load_config(
@@ -192,9 +221,11 @@ class DesktopBridge(QObject):
         self.watchdog_timer.timeout.connect(self._run_ip_watchdog_tick)
 
         if auto_monitor:
+            # 异步预热环境探测，绝不在 UI 主线程同步扫磁盘与注册表
+            QTimer.singleShot(50, self._refresh_detected_async)
             self.monitor_timer.start()
             self.watchdog_timer.start()
-            QTimer.singleShot(350, lambda: self.triggerAudit(False, True))
+            QTimer.singleShot(1500, lambda: self.triggerAudit(False, True))
 
     def _ensure_initial_config(self) -> None:
         if self._config_path_override is not None:
@@ -225,7 +256,38 @@ class DesktopBridge(QObject):
         worker.finished.connect(_cleanup)
         worker.start()
 
-    def _detect_binaries(self) -> dict[str, dict[str, Any]]:
+    def _read_secrets_map_cached(self) -> dict[str, str]:
+        """按文件 mtime 缓存 secrets.env，避免 build_state_dict 为每个账号反复读盘。"""
+        from .config import parse_env_file
+
+        sec_path = self.app_cfg.secrets_path
+        try:
+            mtime = sec_path.stat().st_mtime if sec_path.is_file() else -1.0
+        except OSError:
+            mtime = -1.0
+        if self._secrets_cache is not None and self._secrets_cache[0] == mtime:
+            return self._secrets_cache[1]
+        parsed = parse_env_file(sec_path)
+        self._secrets_cache = (mtime, parsed)
+        return parsed
+
+    def _refresh_detected_async(self) -> None:
+        """在后台线程探测本机二进制与系统代理，完成后静默刷新界面。"""
+        if self._is_shutdown:
+            return
+
+        def _done(det: dict[str, dict[str, Any]]) -> None:
+            self._detected_cache = det
+            if not self._is_shutdown:
+                self._push_state()
+
+        self._run_async(lambda: self._detect_binaries(force=True), _done, lambda _: None)
+
+    def _detect_binaries(self, force: bool = False) -> dict[str, dict[str, Any]]:
+        """探测本机二进制与系统代理（带内存缓存，绝不在 UI 主线程解析大 YAML）。"""
+        if self._detected_cache is not None and not force:
+            return self._detected_cache
+
         g = self.app_cfg.global_cfg
         probes = {
             "mihomo": lambda: resolve_mihomo_bin(g),
@@ -249,13 +311,13 @@ class DesktopBridge(QObject):
             "ini_path": sb["ini_path"],
             "installer_path": sb["installer_path"],
         }
-        cv = discover_clash_verge_profiles()
+        # 仅做微秒级目录探测，真正解析 270+ 节点推迟到点击「从 Clash Verge 选节点」时执行
+        cv_dir = get_clash_verge_dir()
         out["clash_verge"] = {
-            "ok": bool(cv.get("found")),
-            "profiles_count": len(cv.get("profiles") or []),
-            "nodes_count": len(cv.get("nodes") or []),
+            "ok": cv_dir.is_dir() and (cv_dir / "profiles").is_dir(),
         }
         out["local_proxy"] = detect_local_system_proxy()
+        self._detected_cache = out
         return out
 
     @staticmethod
@@ -295,12 +357,24 @@ class DesktopBridge(QObject):
 
     def build_state_dict(self) -> dict[str, Any]:
         g = self.app_cfg.global_cfg
+        env_map = self._read_secrets_map_cached()
         accounts_list: list[dict[str, Any]] = []
         for acc in self.app_cfg.accounts.values():
             st = self.state_store.load(acc.account_id)
             chk = st.get("last_check")
             geo_tz = ((chk or {}).get("purity") or {}).get("geo_timezone") if isinstance(chk, dict) else None
             secrets_ready, missing_labels, first_missing_input = self._summarize_missing_secrets(acc)
+            prefix = f"{acc.account_id.upper()}_"
+            acc_secrets = {
+                "relay_server": env_map.get(f"{prefix}RELAY_SERVER", ""),
+                "relay_username": env_map.get(f"{prefix}RELAY_USERNAME", ""),
+                "relay_password": env_map.get(f"{prefix}RELAY_PASSWORD", ""),
+                "relay_uuid": env_map.get(f"{prefix}RELAY_UUID", ""),
+                "relay_sni": env_map.get(f"{prefix}RELAY_SNI", ""),
+                "exit_server": env_map.get(f"{prefix}EXIT_SERVER", ""),
+                "exit_user": env_map.get(f"{prefix}EXIT_USER", ""),
+                "exit_pass": env_map.get(f"{prefix}EXIT_PASS", ""),
+            }
             fallbacks_view = [
                 {
                     "index": idx,
@@ -337,6 +411,9 @@ class DesktopBridge(QObject):
                     "timezone": acc.timezone,
                     "language": acc.language,
                     "locale": acc.locale,
+                    "use_relay": acc.use_relay,
+                    "relay_label": acc.relay_label,
+                    "exit_label": acc.exit_label,
                     "relay_strategy": acc.relay_strategy,
                     "relay": {
                         k: v
@@ -344,11 +421,15 @@ class DesktopBridge(QObject):
                         if k not in ("password", "uuid", "username", "token", "private-key", "obfs-password")
                     },
                     "relay_fallbacks": fallbacks_view,
-                    "exit": {k: v for k, v in acc.exit_proxy.items() if k not in ("password", "username")},
+                    "exit": {
+                        k: v
+                        for k, v in acc.exit_proxy.items()
+                        if k not in ("password", "username", "uuid", "token", "private-key", "obfs-password")
+                    },
                     "browser": acc.browser,
                     "claude_desktop": acc.claude_desktop,
                     "claude_code": acc.claude_code,
-                    "secrets": read_account_secret_values(acc.account_id, self.app_cfg.secrets_path),
+                    "secrets": acc_secrets,
                     "last_check": chk,
                     "kill_events": st.get("kill_events") or [],
                     "archives": list_profile_archives(acc.account_id, g),
@@ -365,6 +446,22 @@ class DesktopBridge(QObject):
                 }
             )
 
+        if self._detected_cache is not None:
+            detected = self._detected_cache
+        elif self._auto_monitor:
+            # 实机首屏绝不阻塞主线程，由后台 _refresh_detected_async 秒级回填
+            detected = {
+                "mihomo": {"ok": True, "name": "探测中…", "path": ""},
+                "desktop": {"ok": False, "name": "", "path": ""},
+                "chrome": {"ok": True, "name": "探测中…", "path": ""},
+                "edge": {"ok": False, "name": "", "path": ""},
+                "sandboxie": {"ok": False, "name": "", "path": "", "ini_path": "", "installer_path": ""},
+                "clash_verge": {"ok": False},
+                "local_proxy": {"ok": False, "scheme": "http", "host": "127.0.0.1", "port": 7897, "source": "", "reachable": False},
+            }
+        else:
+            detected = self._detect_binaries()
+
         return {
             "version": __version__,
             "palette": list(ACCENT_COLOR_PALETTE),
@@ -372,7 +469,7 @@ class DesktopBridge(QObject):
             "secrets_path": str(self.app_cfg.secrets_path),
             "warnings": self.app_cfg.warnings,
             "audited_at": self._audited_at,
-            "detected": self._detect_binaries(),
+            "detected": detected,
             "global": {
                 "mihomo_bin": g.mihomo_bin,
                 "chrome_bin": g.chrome_bin,
@@ -399,14 +496,67 @@ class DesktopBridge(QObject):
     def _push_state(self) -> None:
         self.stateUpdated.emit(json.dumps(self.build_state_dict(), ensure_ascii=False))
 
+    def _find_free_port(self, start_port: int, exclude: set[int]) -> int:
+        from .utils import is_tcp_port_open
+
+        port = start_port
+        while port < 60000:
+            if port not in exclude and not is_tcp_port_open("127.0.0.1", port, timeout=0.15):
+                return port
+            port += 1
+        raise LauncherError("未找到可用的本地空闲端口。")
+
+    def _auto_reassign_busy_port_if_needed(self, acc: AccountConfig) -> AccountConfig:
+        """若账号代理端口被外部非受管程序占用，自动顺延分配空闲端口并持久化，免手动折腾。"""
+        from .utils import is_tcp_port_open
+
+        st = get_mihomo_status(acc, self.state_store)
+        if st["running"] or not is_tcp_port_open("127.0.0.1", acc.mihomo_port, timeout=0.25):
+            return acc
+
+        used: set[int] = set()
+        for other in self.app_cfg.accounts.values():
+            used.update((other.mihomo_port, other.controller_port, other.cdp_port))
+
+        base = 18891 if acc.mihomo_port < 18800 else acc.mihomo_port + 1
+        new_port = self._find_free_port(base, used)
+        used.add(new_port)
+        new_ctrl = acc.controller_port
+        if is_tcp_port_open("127.0.0.1", new_ctrl, timeout=0.15):
+            new_ctrl = self._find_free_port(new_port + 10000, used)
+
+        old_port = acc.mihomo_port
+        update_account_fields(
+            self.app_cfg.config_path,
+            self.app_cfg.secrets_path,
+            acc.account_id,
+            {"mihomo_port": new_port, "controller_port": new_ctrl},
+        )
+        self.app_cfg = load_config(
+            config_path=self._config_path_override,
+            secrets_path=self._secrets_path_override,
+        )
+        new_acc = self.app_cfg.get_account(acc.account_id)
+        self._emit_log(
+            "WARN",
+            f"[{acc.account_id}] 端口 {old_port} 已被本机其他程序占用，已自动切换至空闲端口 {new_port}",
+        )
+        return new_acc
+
     def _reload_config(self) -> None:
         self.app_cfg = load_config(
             config_path=self._config_path_override,
             secrets_path=self._secrets_path_override,
         )
         self.state_store = StateStore(self.app_cfg.global_cfg.runtime_dir)
+        self._secrets_cache = None
         self.watchdog_timer.setInterval(max(10, self.app_cfg.global_cfg.ip_watchdog_interval_sec) * 1000)
+        self.configChanged.emit()
         self._push_state()
+        if self._auto_monitor:
+            self._refresh_detected_async()
+        else:
+            self._detected_cache = None
 
     def _run_ip_watchdog_tick(self) -> None:
         """后台 IP 漂移看门狗：仅复核运行中的通道，一旦漂移立即触发 Kill Switch。"""
@@ -535,14 +685,84 @@ class DesktopBridge(QObject):
 
         self._run_async(_job, _done, _fail)
 
+    @staticmethod
+    def _humanize_proxy_error(raw_reason: str) -> str:
+        """将底层 SSL/urllib/网络报错翻译为普通用户一眼能懂的中文提示（原始详情仅留日志抽屉）。"""
+        txt = str(raw_reason or "").strip()
+        low = txt.lower()
+        if not txt:
+            return "无法连接当前出口节点，请检查节点是否有效。"
+        if "unexpected_eof_while_reading" in low or "eof occurred" in low or "502" in low or "bad gateway" in low:
+            return "节点握手后被服务端直接断开（常见于该节点失效、订阅过期、流量用完或密码错误）。"
+        if "407" in low or "proxy authentication" in low:
+            return "代理账号或密码认证失败，请核对用户名与密码。"
+        if "timed out" in low or "timeout" in low or "deadline exceeded" in low:
+            return "连接节点超时无响应，建议更换可用节点或调整中转设置。"
+        if "certificate_verify_failed" in low or "ssl:" in low:
+            return "TLS 加密握手失败，请检查该节点是否误开启/关闭了 TLS。"
+        if "10061" in low or "connection refused" in low:
+            return "连接被目标服务器或本地通道拒绝，请检查端口是否正确。"
+        if "getaddrinfo" in low or "name or service not known" in low or "no address" in low:
+            return "节点域名无法解析，请检查服务器地址是否填写正确。"
+        if "无法通过代理" in txt and "http" in low:
+            return "无法通过当前节点访问检测服务，请更换可用节点后重试。"
+        return txt
+
+    def _diagnose_hop_failure(self, eff_acc: AccountConfig, raw_reason: str = "") -> str:
+        """出口探测失败时，通过 Mihomo 本地控制器逐跳测速定位故障原因（返回通俗中文提示）。"""
+        import urllib.error
+        import urllib.request
+
+        st = self.state_store.load(eff_acc.account_id)
+        secret = str((st.get("mihomo") or {}).get("secret") or "")
+        ctrl_port = int((st.get("mihomo") or {}).get("controller_port") or eff_acc.controller_port)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def _probe_node(proxy_name: str) -> tuple[int | None, int | None]:
+            url = (
+                f"http://127.0.0.1:{ctrl_port}/proxies/{proxy_name}/delay"
+                "?timeout=4500&url=http://www.gstatic.com/generate_204"
+            )
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {secret}"})
+            try:
+                with opener.open(req, timeout=6) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    val = data.get("delay")
+                    return (int(val), 200) if isinstance(val, (int, float)) and val > 0 else (None, 200)
+            except urllib.error.HTTPError as exc:
+                return None, int(exc.code)
+            except Exception:
+                return None, None
+
+        if not eff_acc.use_relay:
+            _, code = _probe_node(f"exit-{eff_acc.account_id}")
+            if code == 503 or "unexpected_eof" in raw_reason.lower():
+                return "当前出口节点连接后被服务端断开（该节点可能已失效、订阅过期、流量耗尽或密码错误），请换一个可用节点。"
+            if code == 504:
+                return "单跳直连当前出口节点超时无响应，请换一个节点，或打开上方「启用中转」再试。"
+            return self._humanize_proxy_error(raw_reason)
+
+        relay_ms, relay_code = _probe_node(f"relay-{eff_acc.account_id}")
+        if relay_ms is not None:
+            return (
+                f"第一跳中转正常（{relay_ms}ms），但通过中转连接第 3 步出口节点失败"
+                "（常见于国内入口节点不支持海外反拨，建议关闭「启用中转」直连，或换成真正的海外静态住宅代理）。"
+            )
+        if relay_code == 503:
+            return "第一跳中转节点连接后被服务端断开（中转可能已过期或密码失效），请更换中转节点或关闭「启用中转」。"
+        return "第一跳中转节点连接超时，请更换第一跳中转节点，或关闭「启用中转」直接测试第 3 步出口。"
+
     @Slot(str)
     def runAction(self, payload_json: str) -> None:  # noqa: N802
         req = json.loads(payload_json)
         action = str(req.get("action") or "")
         acc_id = str(req.get("account_id") or "")
 
-        def _finish(ok: bool, toast: str) -> None:
-            self.actionFinished.emit(json.dumps({"ok": ok, "toast": toast}, ensure_ascii=False))
+        def _finish(ok: bool, toast: str, detail: dict[str, Any] | None = None) -> None:
+            out: dict[str, Any] = {"ok": ok, "toast": toast, "action": action}
+            if detail is not None:
+                out["detail"] = detail
+            self.actionFinished.emit(json.dumps(out, ensure_ascii=False))
             self.triggerAudit(False, True)
 
         if action == "stop_all":
@@ -604,8 +824,9 @@ class DesktopBridge(QObject):
 
             def _job_m() -> str:
                 if action == "mihomo_restart":
-                    info = start_mihomo(acc, self.app_cfg.global_cfg, self.state_store, restart=True)
-                    return f"Mihomo({acc.account_id}) 已重启：127.0.0.1:{info['port']} (PID {info['pid']})"
+                    eff_acc = self._auto_reassign_busy_port_if_needed(acc)
+                    info = start_mihomo(eff_acc, self.app_cfg.global_cfg, self.state_store, restart=True)
+                    return f"Mihomo({eff_acc.account_id}) 已重启：127.0.0.1:{info['port']} (PID {info['pid']})"
                 stopped = stop_mihomo(acc.account_id, self.state_store, purge_config=True)
                 return f"Mihomo({acc.account_id}) " + ("已停止并清理临时配置" if stopped else "当前未运行")
 
@@ -620,9 +841,10 @@ class DesktopBridge(QObject):
             self._emit_log("INFO", f"[{acc.account_id}] 正在试连住宅出口并自动锁定真实 IP、国家与地理时区...")
 
             def _job_probe_lock() -> dict[str, Any]:
-                start_mihomo(acc, self.app_cfg.global_cfg, self.state_store, restart=True)
+                eff_acc = self._auto_reassign_busy_port_if_needed(acc)
+                start_mihomo(eff_acc, self.app_cfg.global_cfg, self.state_store, restart=True)
                 res = verify_account_egress(
-                    acc,
+                    eff_acc,
                     self.app_cfg.global_cfg,
                     state_store=self.state_store,
                     force_skip_lock=True,
@@ -630,12 +852,20 @@ class DesktopBridge(QObject):
                     include_services=True,
                 )
                 if not res.actual_ip:
-                    raise LauncherError(f"试连失败，未能获取真实出口 IP：{res.reason}")
+                    hop_hint = self._diagnose_hop_failure(eff_acc, res.reason)
+                    self._emit_log("ERROR", f"[{eff_acc.account_id}] 底层探测详情：{res.reason}")
+                    raise LauncherError(hop_hint)
 
                 updates: dict[str, Any] = {"expected_exit_ip": res.actual_ip}
                 country = res.loc or (res.purity.country if res.purity else None)
+                lang_used = eff_acc.language
                 if country:
                     updates["expected_country"] = country.upper()
+                    lang_pair = language_for_country(country)
+                    if lang_pair:
+                        updates["language"] = lang_pair[0]
+                        updates["locale"] = lang_pair[1]
+                        lang_used = lang_pair[0]
                 geo_tz = res.purity.geo_timezone if res.purity else None
                 if geo_tz:
                     updates["timezone"] = geo_tz
@@ -643,13 +873,14 @@ class DesktopBridge(QObject):
                 update_account_fields(
                     self.app_cfg.config_path,
                     self.app_cfg.secrets_path,
-                    acc.account_id,
+                    eff_acc.account_id,
                     updates,
                 )
                 return {
                     "ip": res.actual_ip,
                     "country": country or "-",
-                    "timezone": geo_tz or acc.timezone,
+                    "timezone": geo_tz or eff_acc.timezone,
+                    "language": lang_used,
                     "grade": res.purity.grade if res.purity else "-",
                     "score": res.purity.trust_score if res.purity else None,
                 }
@@ -657,9 +888,12 @@ class DesktopBridge(QObject):
             def _done_probe_lock(info: dict[str, Any]) -> None:
                 self._reload_config()
                 sc = f" | 纯净度 [{info['grade']}] {info['score']}/100" if info["score"] is not None else ""
-                msg = f"[{acc.account_id}] 已自动锁定出口 IP={info['ip']} ({info['country']}) · 时区={info['timezone']}{sc}"
+                msg = (
+                    f"[{acc.account_id}] 已自动锁定出口 IP={info['ip']} ({info['country']}) · "
+                    f"时区={info['timezone']} · 语言={info['language']}{sc}"
+                )
                 self._emit_log("PASS", msg)
-                _finish(True, f"已自动锁定 {info['ip']} · {info['timezone']}")
+                _finish(True, f"已自动锁定 {info['ip']} · {info['timezone']} · {info['language']}")
 
             self._run_async(
                 _job_probe_lock,
@@ -668,13 +902,88 @@ class DesktopBridge(QObject):
             )
             return
 
+        if action == "test_exit":
+            mode_txt = "中转+出口双跳" if acc.use_relay else "单跳直连出口"
+            self._emit_log("INFO", f"[{acc.account_id}] 正在测试出口连通性、纯净度与 Claude 访问（{mode_txt}）...")
+
+            def _job_test_exit() -> dict[str, Any]:
+                eff_acc = self._auto_reassign_busy_port_if_needed(acc)
+                start_mihomo(eff_acc, self.app_cfg.global_cfg, self.state_store, restart=True)
+                res = verify_account_egress(
+                    eff_acc,
+                    self.app_cfg.global_cfg,
+                    state_store=self.state_store,
+                    force_skip_lock=True,
+                    include_purity=True,
+                    include_services=True,
+                )
+                if not res.actual_ip:
+                    hop_hint = self._diagnose_hop_failure(eff_acc, res.reason)
+                    return {
+                        "account_id": eff_acc.account_id,
+                        "ok": False,
+                        "use_relay": eff_acc.use_relay,
+                        "hop_hint": hop_hint,
+                        "error": res.reason,
+                    }
+
+                svcs = res.services or {}
+                claude_svc = svcs.get("claude.ai") or next(iter(svcs.values()), {})
+                purity = res.purity
+                country_code = (res.loc or (purity.country if purity else "") or "-").upper()
+                lang_pair = language_for_country(country_code)
+                return {
+                    "account_id": eff_acc.account_id,
+                    "ok": True,
+                    "use_relay": eff_acc.use_relay,
+                    "ip": res.actual_ip,
+                    "country": country_code,
+                    "colo": res.colo or "-",
+                    "latency_ms": res.latency_ms,
+                    "grade": purity.grade if purity else "-",
+                    "score": purity.trust_score if purity else None,
+                    "ip_type": purity.ip_type if purity else "未知",
+                    "org": purity.org if purity else "",
+                    "geo_timezone": purity.geo_timezone if purity else "",
+                    "suggested_language": lang_pair[0] if lang_pair else "",
+                    "suggested_locale": lang_pair[1] if lang_pair else "",
+                    "claude_ok": bool(claude_svc.get("ok")) if isinstance(claude_svc, dict) else False,
+                    "claude_ms": claude_svc.get("ms") if isinstance(claude_svc, dict) else None,
+                }
+
+            def _done_test_exit(info: dict[str, Any]) -> None:
+                if info.get("ok"):
+                    sc = f" | 纯净度 [{info['grade']}] {info['score']}/100 ({info['ip_type']})" if info["score"] is not None else ""
+                    c_txt = f" | claude.ai {info['claude_ms']}ms" if info.get("claude_ok") else " | claude.ai 不可达"
+                    msg = f"[{acc.account_id}] 出口测试通过：{info['ip']} ({info['country']}/{info['colo']}, {info['latency_ms'] or '-'}ms){sc}{c_txt}"
+                    self._emit_log("PASS", msg)
+                    _finish(True, f"出口测试通过：{info['ip']} ({info['country']})", detail=info)
+                else:
+                    friendly = info.get("hop_hint") or self._humanize_proxy_error(info.get("error") or "")
+                    raw_err = info.get("error") or ""
+                    self._emit_log("ERROR", f"[{acc.account_id}] 出口测试失败：{friendly}")
+                    if raw_err and raw_err != friendly:
+                        self._emit_log("INFO", f"[{acc.account_id}] 底层详情：{raw_err}")
+                    _finish(False, friendly, detail={**info, "hop_hint": friendly})
+
+            self._run_async(
+                _job_test_exit,
+                _done_test_exit,
+                lambda err: (
+                    self._emit_log("ERROR", f"[{acc.account_id}] 出口测试异常：{err}"),
+                    _finish(False, err, detail={"account_id": acc.account_id, "ok": False, "error": err}),
+                ),
+            )
+            return
+
         if action == "check_egress":
             self._emit_log("INFO", f"[{acc.account_id}] 正在开启 Mihomo 并执行五维风控体检...")
 
             def _job_chk() -> Any:
-                start_mihomo(acc, self.app_cfg.global_cfg, self.state_store, restart=False)
+                eff_acc = self._auto_reassign_busy_port_if_needed(acc)
+                start_mihomo(eff_acc, self.app_cfg.global_cfg, self.state_store, restart=False)
                 return verify_account_egress(
-                    acc,
+                    eff_acc,
                     self.app_cfg.global_cfg,
                     state_store=self.state_store,
                     include_purity=True,
@@ -692,7 +1001,12 @@ class DesktopBridge(QObject):
                     f"{res.latency_ms or '-'}ms){p_txt} | {res.reason}"
                 )
                 self._emit_log("PASS" if res.ok else "BLOCK", summary)
-                toast = f"{acc.account_id} 体检通过：{res.actual_ip}" if res.ok else f"{acc.account_id} 已拦截：{res.reason}"
+                self._push_state()
+                if res.ok:
+                    toast = f"{acc.account_id} 体检通过：{res.actual_ip}"
+                else:
+                    friendly_reason = self._humanize_proxy_error(res.reason)
+                    toast = f"{acc.account_id} 校验未通过：{friendly_reason}"
                 _finish(res.ok, toast)
 
             self._run_async(
@@ -726,44 +1040,190 @@ class DesktopBridge(QObject):
             )
             return
 
+        if action == "open_egress_observatory":
+            observatory_url = "https://blackslience-reaper.github.io/egress-observatory/"
+            browser_kind_obs = str(req.get("browser_kind") or "").strip().lower() or None
+            self._emit_log("INFO", f"[{acc.account_id}] 正在通过隔离通道拉起浏览器打开出口测漏页...")
+
+            def _job_obs() -> dict[str, Any]:
+                eff_acc = self._auto_reassign_busy_port_if_needed(acc)
+                start_mihomo(eff_acc, self.app_cfg.global_cfg, self.state_store, restart=False)
+                sp = build_browser_spec(
+                    eff_acc,
+                    self.app_cfg.global_cfg,
+                    browser_kind=browser_kind_obs,
+                    url_override=observatory_url,
+                    app_mode=False,
+                )
+                rec = execute_launch(eff_acc, sp, self.state_store)
+                return {"kind": sp.kind, "pid": rec.get("pid"), "port": eff_acc.mihomo_port}
+
+            def _done_obs(info: dict[str, Any]) -> None:
+                msg = (
+                    f"[{acc.account_id}] 已在隔离 {info['kind']} (代理 :{info['port']}, PID {info['pid']}) "
+                    f"中打开出口检测站：{observatory_url}"
+                )
+                self._emit_log("PASS", msg)
+                _finish(True, "已在隔离浏览器打开 Egress Observatory 检测页")
+
+            self._run_async(
+                _job_obs,
+                _done_obs,
+                lambda err: (self._emit_log("ERROR", f"[{acc.account_id}] 打开检测站失败：{err}"), _finish(False, err)),
+            )
+            return
+
+        if action == "check_update":
+            self._emit_log("INFO", "正在连接 GitHub 检查最新版本...")
+
+            def _job_check_upd() -> dict[str, Any]:
+                return check_for_updates()
+
+            def _done_check_upd(info: dict[str, Any]) -> None:
+                lvl = "WARN" if info.get("has_update") else "PASS"
+                self._emit_log(lvl, f"[更新] {info['message']}")
+                _finish(True, info["message"], detail=info)
+
+            self._run_async(
+                _job_check_upd,
+                _done_check_upd,
+                lambda err: (
+                    self._emit_log("ERROR", f"[更新] {err}"),
+                    _finish(False, err, detail={"ok": False, "message": err}),
+                ),
+            )
+            return
+
+        if action == "do_update":
+            self._emit_log("INFO", "正在执行一键安全更新（自动保留本地 config 与 runtime 数据）...")
+
+            def _job_do_upd() -> dict[str, Any]:
+                return perform_one_click_update()
+
+            def _done_do_upd(res: dict[str, Any]) -> None:
+                lvl = "PASS" if res.get("updated") else "INFO"
+                self._emit_log(lvl, f"[更新] {res['message']}")
+                _finish(True, res["message"], detail=res)
+
+            self._run_async(
+                _job_do_upd,
+                _done_do_upd,
+                lambda err: (
+                    self._emit_log("ERROR", f"[更新] {err}"),
+                    _finish(False, err, detail={"ok": False, "message": err}),
+                ),
+            )
+            return
+
+        if action == "restart_app":
+            if self._window is not None and hasattr(self._window, "restart_application"):
+                QTimer.singleShot(150, self._window.restart_application)
+                _finish(True, "正在重启客户端以加载新版本…")
+            else:
+                _finish(False, "当前非桌面窗口模式，请手动重启。")
+            return
+
+        if action == "set_windows_tz":
+            win_tz_id = str(req.get("win_tz_id") or "").strip()
+            self._emit_log("INFO", f"正在请求 Windows 系统时区切换为：{win_tz_id} ...")
+
+            def _job_set_tz() -> dict[str, Any]:
+                return set_windows_timezone_elevated(win_tz_id)
+
+            def _done_set_tz(res: dict[str, Any]) -> None:
+                self._push_state()
+                if res.get("ok"):
+                    msg = f"Windows 本机时区已切换为：{res.get('current_win_tz')} ({res.get('current_iana') or '-'})"
+                    self._emit_log("PASS", msg)
+                    _finish(True, msg, detail=res)
+                else:
+                    msg = f"系统时区尚未变更为 {win_tz_id}（当前仍为 {res.get('current_win_tz') or '未知'}），请确认已允许 UAC 或在系统设置中手动修改。"
+                    self._emit_log("WARN", msg)
+                    _finish(False, msg, detail=res)
+
+            self._run_async(
+                _job_set_tz,
+                _done_set_tz,
+                lambda err: (self._emit_log("ERROR", f"切换系统时区失败：{err}"), _finish(False, err)),
+            )
+            return
+
         if action == "launch":
             target = str(req.get("target") or "webapp")
             backend = req.get("backend")
+            browser_kind_req = str(req.get("browser_kind") or "").strip().lower() or None
             if not acc.enabled:
                 msg = f"账号 {acc.account_id} 已禁用，请先在「账号与代理」页开启启用。"
                 self._emit_log("WARN", msg)
                 _finish(False, msg)
                 return
 
+            if target in ("desktop", "all"):
+                tz_chk = is_windows_tz_matching(acc.timezone)
+                if not tz_chk["ok"]:
+                    cur_txt = tz_chk["current_iana"] or tz_chk["current_win_tz"] or "未知"
+                    msg = (
+                        f"硬性校验拦截：本机系统时区为 {cur_txt}，"
+                        f"与账号目标时区 {acc.timezone} 不一致，未对齐前禁止启动 Claude Desktop。"
+                    )
+                    self._emit_log("BLOCK", f"[{acc.account_id}] {msg}")
+                    _finish(
+                        False,
+                        msg,
+                        detail={
+                            "blocked_by": "desktop_timezone",
+                            "account_id": acc.account_id,
+                            "target": target,
+                            **tz_chk,
+                        },
+                    )
+                    return
+
             self._emit_log("INFO", f"[{acc.account_id}] 正在校验出口 IP 并启动 {target}...")
 
             def _job_launch() -> dict[str, Any]:
-                start_mihomo(acc, self.app_cfg.global_cfg, self.state_store, restart=False)
+                if target in ("desktop", "all"):
+                    rechk = is_windows_tz_matching(acc.timezone)
+                    if not rechk["ok"]:
+                        raise LauncherError(
+                            f"本机系统时区 ({rechk['current_iana'] or rechk['current_win_tz']}) "
+                            f"与目标时区 {acc.timezone} 不一致，拒绝启动 Claude Desktop。"
+                        )
+                eff_acc = self._auto_reassign_busy_port_if_needed(acc)
+                start_mihomo(eff_acc, self.app_cfg.global_cfg, self.state_store, restart=False)
                 chk = verify_account_egress(
-                    acc,
+                    eff_acc,
                     self.app_cfg.global_cfg,
                     state_store=self.state_store,
-                    include_purity=acc.block_datacenter_ip,
+                    include_purity=eff_acc.block_datacenter_ip,
                     include_services=False,
                 )
                 if not chk.ok:
-                    raise LauncherError(f"出口 IP 校验未通过，拒绝启动：{chk.reason}")
+                    friendly = self._humanize_proxy_error(chk.reason)
+                    if chk.reason != friendly:
+                        self._emit_log("INFO", f"[{eff_acc.account_id}] 启动校验底层详情：{chk.reason}")
+                    raise LauncherError(f"出口校验未通过，拒绝启动：{friendly}")
 
                 launched: list[tuple[Any, dict[str, Any]]] = []
                 if target == "webapp":
-                    sp = build_browser_spec(acc, self.app_cfg.global_cfg, app_mode=True)
-                    launched.append((sp, execute_launch(acc, sp, self.state_store)))
+                    sp = build_browser_spec(
+                        eff_acc,
+                        self.app_cfg.global_cfg,
+                        browser_kind=browser_kind_req,
+                        app_mode=True,
+                    )
+                    launched.append((sp, execute_launch(eff_acc, sp, self.state_store)))
                 elif target in ("chrome", "edge"):
-                    sp = build_browser_spec(acc, self.app_cfg.global_cfg, browser_kind=target, app_mode=False)
-                    launched.append((sp, execute_launch(acc, sp, self.state_store)))
+                    sp = build_browser_spec(eff_acc, self.app_cfg.global_cfg, browser_kind=target, app_mode=False)
+                    launched.append((sp, execute_launch(eff_acc, sp, self.state_store)))
                 elif target == "desktop":
-                    sp = build_claude_desktop_spec(acc, self.app_cfg.global_cfg)
-                    launched.append((sp, execute_launch(acc, sp, self.state_store)))
+                    sp = build_claude_desktop_spec(eff_acc, self.app_cfg.global_cfg)
+                    launched.append((sp, execute_launch(eff_acc, sp, self.state_store)))
                 elif target == "all":
-                    sp1 = build_browser_spec(acc, self.app_cfg.global_cfg, app_mode=True)
-                    launched.append((sp1, execute_launch(acc, sp1, self.state_store)))
-                    sp2 = build_claude_desktop_spec(acc, self.app_cfg.global_cfg)
-                    launched.append((sp2, execute_launch(acc, sp2, self.state_store)))
+                    sp1 = build_browser_spec(eff_acc, self.app_cfg.global_cfg, app_mode=True)
+                    launched.append((sp1, execute_launch(eff_acc, sp1, self.state_store)))
+                    sp2 = build_claude_desktop_spec(eff_acc, self.app_cfg.global_cfg)
+                    launched.append((sp2, execute_launch(eff_acc, sp2, self.state_store)))
                 elif target == "code":
                     chosen = str(backend or acc.claude_code.get("backend", "native"))
                     if chosen == "native":
@@ -933,6 +1393,24 @@ class DesktopBridge(QObject):
         if os.name == "nt":
             os.startfile(str(self.app_cfg.config_path.parent))  # type: ignore[attr-defined]
 
+    @Slot(result=str)
+    def openWindowsTimezoneSettings(self) -> str:  # noqa: N802
+        try:
+            open_windows_timezone_settings()
+            return json.dumps({"ok": True}, ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    @Slot(str, result=str)
+    def checkDesktopTimezone(self, account_id: str) -> str:  # noqa: N802
+        try:
+            acc = self.app_cfg.get_account(account_id)
+            chk = is_windows_tz_matching(acc.timezone)
+            self._push_state()
+            return json.dumps({"account_id": acc.account_id, **chk}, ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
     @Slot(str, result=str)
     def previewDryRun(self, account_id: str) -> str:  # noqa: N802
         acc = self.app_cfg.get_account(account_id)
@@ -1095,20 +1573,28 @@ class DesktopBridge(QObject):
         return yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True)
 
     def shutdown(self) -> None:
+        if self._is_shutdown:
+            return
+        self._is_shutdown = True
         self.monitor_timer.stop()
         self.watchdog_timer.stop()
         for acc_id in list(self.app_cfg.accounts.keys()):
             stop_cdp_timezone_guard(acc_id)
         for worker in list(self._workers):
             if worker.isRunning():
-                worker.wait(500)
+                worker.wait(1500)
 
 
 class _DesktopWebPage(QWebEnginePage):
     """记录前端控制台错误到本地日志，方便排查且保持原生体验。"""
 
-    def __init__(self, log_file: Path, parent: QObject | None = None) -> None:
-        super().__init__(parent)
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        log_file: Path,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(profile, parent)
         self._log_file = log_file
 
     def javaScriptConsoleMessage(  # noqa: N802
@@ -1150,28 +1636,60 @@ class ClaudeIsoMainWindow(QMainWindow):
             auto_monitor=auto_monitor,
         )
 
-        self.web = QWebEngineView(self)
-        page = _DesktopWebPage(
+        # 原生 Qt 首屏占位页：窗口 0ms 即响应可拖动，WebEngine 首帧就绪后瞬切
+        # 先创建 _stack 再创建 _web_profile，保证 Qt 析构时先销毁 page/view 再释放 profile
+        self._stack = QStackedWidget(self)
+        splash = QWidget(self._stack)
+        splash.setStyleSheet("background-color: #141413;")
+        sp_layout = QVBoxLayout(splash)
+        sp_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_title = QLabel(f"Claude Safe v{__version__}", splash)
+        lbl_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_title.setStyleSheet("color: #f4f3ee; font-size: 20px; font-weight: 700;")
+        lbl_sub = QLabel("正在初始化本地安全隔离工作台…", splash)
+        lbl_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_sub.setStyleSheet("color: #a8a49c; font-size: 13px; margin-top: 6px;")
+        sp_layout.addWidget(lbl_title)
+        sp_layout.addWidget(lbl_sub)
+
+        # 内存级无痕 WebEngine Profile：彻底避免多进程/重开抢占默认磁盘 Cache 锁导致黑屏未响应
+        self._web_profile = QWebEngineProfile(self)
+        self._web_profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+        self._web_profile.setPersistentCookiesPolicy(
+            QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
+        )
+
+        self.web = QWebEngineView(self._stack)
+        self._web_page = _DesktopWebPage(
+            self._web_profile,
             self.bridge.app_cfg.global_cfg.runtime_dir / "logs" / "ui-console.log",
             self.web,
         )
-        page.setBackgroundColor(QColor("#141413"))
-        self.web.setPage(page)
+        self._web_page.setBackgroundColor(QColor("#141413"))
+        self.web.setPage(self._web_page)
         self.web.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
 
-        self.channel = QWebChannel(page)
+        self.channel = QWebChannel(self._web_page)
         self.channel.registerObject("bridge", self.bridge)
-        page.setWebChannel(self.channel)
+        self._web_page.setWebChannel(self.channel)
+
+        self._stack.addWidget(splash)
+        self._stack.addWidget(self.web)
+        self._stack.setCurrentWidget(splash)
+        self.setCentralWidget(self._stack)
+
+        self.web.loadFinished.connect(lambda _ok: self._stack.setCurrentWidget(self.web))
+        QTimer.singleShot(2500, lambda: self._stack.setCurrentWidget(self.web))
 
         index_html = (UI_DIR / "index.html").resolve()
         self.web.setUrl(QUrl.fromLocalFile(str(index_html)))
-        self.setCentralWidget(self.web)
 
         self._really_quit = False
         self._tray_notified = False
         self._tray: QSystemTrayIcon | None = None
+        self._single_instance_server: QLocalServer | None = None
         self._init_tray()
-        self.bridge.stateUpdated.connect(lambda _: self._rebuild_tray_menu())
+        self.bridge.configChanged.connect(self._rebuild_tray_menu)
 
     def _init_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -1231,6 +1749,12 @@ class ClaudeIsoMainWindow(QMainWindow):
 
     def quit_completely(self) -> None:
         self._really_quit = True
+        if self._single_instance_server is not None:
+            try:
+                self._single_instance_server.close()
+            except Exception:
+                pass
+            self._single_instance_server = None
         if self._tray is not None:
             self._tray.hide()
         self.bridge.shutdown()
@@ -1238,6 +1762,28 @@ class ClaudeIsoMainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.quit()
+
+    def restart_application(self) -> None:
+        """释放单实例管道并拉起全新客户端进程，用于一键更新后无缝重启。"""
+        if self._single_instance_server is not None:
+            try:
+                self._single_instance_server.close()
+            except Exception:
+                pass
+            self._single_instance_server = None
+        entry = PROJECT_ROOT / "claude-iso-gui.py"
+        if entry.is_file():
+            creationflags = 0
+            if os.name == "nt":
+                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                    subprocess, "DETACHED_PROCESS", 0
+                )
+            subprocess.Popen(
+                [sys.executable, str(entry)],
+                cwd=str(PROJECT_ROOT),
+                creationflags=creationflags,
+            )
+        self.quit_completely()
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802
         if (
@@ -1279,13 +1825,53 @@ def _force_show_window(win: QMainWindow) -> None:
             pass
 
 
+SINGLE_INSTANCE_PIPE = "ClaudeSafeIsoGui_SingleInstance_v1"
+
+
+def _try_activate_existing_instance() -> bool:
+    """若已有客户端实例在运行（含托盘常驻），通过本地命名管道秒级唤醒其窗口。"""
+    sock = QLocalSocket()
+    sock.connectToServer(SINGLE_INSTANCE_PIPE)
+    if not sock.waitForConnected(220):
+        return False
+    sock.write(b"SHOW\n")
+    sock.flush()
+    sock.waitForBytesWritten(300)
+    sock.disconnectFromServer()
+    return True
+
+
+def _start_single_instance_server(win: ClaudeIsoMainWindow) -> QLocalServer | None:
+    """启动本地命名管道监听，再次双击桌面图标时唤醒当前窗口而非重复多开。"""
+    QLocalServer.removeServer(SINGLE_INSTANCE_PIPE)
+    server = QLocalServer(win)
+    if not server.listen(SINGLE_INSTANCE_PIPE):
+        return None
+
+    def _on_conn() -> None:
+        while server.hasPendingConnections():
+            conn = server.nextPendingConnection()
+            if conn is not None:
+                conn.waitForReadyRead(100)
+                conn.readAll()
+                conn.disconnectFromServer()
+                conn.deleteLater()
+        _force_show_window(win)
+
+    server.newConnection.connect(_on_conn)
+    return server
+
+
 def launch_gui(
     config_path: Path | None = None,
     secrets_path: Path | None = None,
 ) -> int:
-    """启动现代桌面客户端主事件循环。"""
+    """启动现代桌面客户端主事件循环（单实例互斥：重复点击图标秒级唤醒托盘窗口）。"""
     app = QApplication.instance() or QApplication(sys.argv)
+    if _try_activate_existing_instance():
+        return 0
     win = ClaudeIsoMainWindow(config_path=config_path, secrets_path=secrets_path)
+    win._single_instance_server = _start_single_instance_server(win)
     _force_show_window(win)
     QTimer.singleShot(180, lambda: _force_show_window(win))
     return int(app.exec())

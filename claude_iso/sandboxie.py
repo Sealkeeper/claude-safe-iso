@@ -13,18 +13,12 @@ from .utils import PROJECT_ROOT, ensure_dir
 
 
 def _detect_installer_path() -> str:
-    candidates = [
+    for c in (
         Path(r"D:\software\Sandboxie-Plus-x64-v1.19.1.exe"),
         PROJECT_ROOT / "bin" / "Sandboxie-Plus-x64-v1.19.1.exe",
-    ]
-    for c in candidates:
+    ):
         if c.is_file():
             return str(c)
-    soft_dir = Path(r"D:\software")
-    if soft_dir.is_dir():
-        for found in sorted(soft_dir.glob("Sandboxie-Plus*.exe"), reverse=True):
-            if found.is_file():
-                return str(found)
     return ""
 
 
@@ -47,15 +41,18 @@ def detect_sandboxie(global_cfg: GlobalConfig) -> dict[str, Any]:
             r"C:\Program Files\Sandboxie\Start.exe",
         ):
             candidates.append(Path(raw))
-        found_which = shutil.which("Start.exe")
-        if found_which:
-            candidates.append(Path(found_which))
 
     start_exe: Path | None = None
     for cand in candidates:
         if cand.is_file():
             start_exe = cand
             break
+
+    # 仅在常见安装路径都未命中时，才回退扫描 PATH，避免无谓阻塞
+    if start_exe is None and is_auto:
+        found_which = shutil.which("Start.exe")
+        if found_which and Path(found_which).is_file():
+            start_exe = Path(found_which)
 
     sbie_ini_exe: Path | None = None
     if start_exe is not None:
@@ -68,16 +65,11 @@ def detect_sandboxie(global_cfg: GlobalConfig) -> dict[str, Any]:
     if ini_configured and ini_configured.lower() != "auto" and "[TARGET_PATH]" not in ini_configured:
         ini_path = Path(os.path.expandvars(ini_configured)).expanduser()
     else:
-        ini_candidates: list[Path] = []
-        if start_exe is not None:
-            ini_candidates.append(start_exe.parent / "Sandboxie.ini")
         win_dir = Path(os.environ.get("WINDIR", r"C:\Windows"))
-        ini_candidates.append(win_dir / "Sandboxie.ini")
-        for ic in ini_candidates:
-            if ic.is_file():
-                ini_path = ic
-                break
-        if ini_path is None:
+        portable_ini = (start_exe.parent / "Sandboxie.ini") if start_exe is not None else None
+        if portable_ini is not None and portable_ini.is_file():
+            ini_path = portable_ini
+        else:
             ini_path = win_dir / "Sandboxie.ini"
 
     return {
@@ -85,7 +77,7 @@ def detect_sandboxie(global_cfg: GlobalConfig) -> dict[str, Any]:
         "start_exe": str(start_exe) if start_exe else "",
         "sbie_ini_exe": str(sbie_ini_exe) if sbie_ini_exe else "",
         "ini_path": str(ini_path) if ini_path else "",
-        "installer_path": _detect_installer_path(),
+        "installer_path": "" if start_exe is not None else _detect_installer_path(),
     }
 
 
@@ -105,7 +97,7 @@ def build_sandboxie_entries(
         ("AutoRecover", "n", False),
         ("BlockNetworkFiles", "y", False),
         ("BoxNameTitle", "y", False),
-        ("BorderColor", f"{border_hex},ttl", False),
+        ("BorderColor", f"{border_hex},on,4", False),
         ("NetworkEnableWFP", "y", False),
         (
             "NetworkAccess",

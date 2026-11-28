@@ -431,6 +431,19 @@ def _cmd_gui(args: argparse.Namespace) -> int:
     return launch_gui(config_path=cfg_path, secrets_path=sec_path)
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    from .updater import check_for_updates, perform_one_click_update
+
+    if getattr(args, "check", False):
+        info = check_for_updates()
+        print(f"[INFO] 仓库：{info['repo']} | 模式：{info['mode']}")
+        print(f"[INFO] {info['message']}")
+        return 0
+    res = perform_one_click_update(allow_pip_sync=not getattr(args, "no_pip", False))
+    print(f"[{'PASS' if res['updated'] else 'INFO'}] {res['message']}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="claude-iso",
@@ -534,6 +547,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gui = sub.add_parser("gui", help="打开 Windows 桌面图形客户端")
     p_gui.set_defaults(func=_cmd_gui)
+
+    p_upd = sub.add_parser("update", help="检查并一键更新到 GitHub 最新版本（自动保留本地配置与密钥）")
+    p_upd.add_argument("--check", action="store_true", help="仅检查是否有更新，不执行拉取")
+    p_upd.add_argument("--no-pip", action="store_true", help="跳过 requirements.txt 依赖同步")
+    p_upd.set_defaults(func=_cmd_update)
 
     return parser
 

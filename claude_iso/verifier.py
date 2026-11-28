@@ -16,6 +16,7 @@ from .utils import (
     StateStore,
     get_windows_timezone_iana,
     is_tcp_port_open,
+    is_windows_tz_matching,
     now_iso,
 )
 
@@ -360,13 +361,23 @@ def aggregate_ip_purity_sources(
     is_res: bool | None
     if is_dc is True:
         is_res = False
-    elif is_dual or (ipapi_info and ipapi_info.is_residential is True) or (com_hosting is False and com_proxy is False):
+    elif is_dual or (ipapi_info and ipapi_info.is_residential is True):
         is_res = True
     else:
         is_res = ipapi_info.is_residential if ipapi_info else None
 
     score = 90
-    if is_dual:
+    if ipapi_info is None:
+        score -= 24
+        breakdown.append(
+            {
+                "item": "核心风控库未命中",
+                "delta": -24,
+                "detail": "ipapi.is 未返回，仅免费库参考，建议点「深度检测」",
+                "source": "风控降级",
+            }
+        )
+    elif is_dual:
         score += 8
         breakdown.append(
             {
@@ -383,7 +394,7 @@ def aggregate_ip_purity_sources(
                 "item": "住宅 / ISP 属性确认",
                 "delta": 4,
                 "detail": "非机房托管网络",
-                "source": "ipapi.is/ip-api.com",
+                "source": "ipapi.is",
             }
         )
 
@@ -450,12 +461,17 @@ def aggregate_ip_purity_sources(
     if ipapi_info is None and com_hosting is None and com_proxy is None:
         final_score = None
     else:
-        final_score = max(0, min(100, score))
+        capped = min(68, score) if ipapi_info is None else score
+        final_score = max(0, min(100, capped))
 
     ip_type = (
         "机房 (Datacenter)"
         if is_dc is True
-        else ("双 ISP 住宅" if is_dual else ("住宅 / ISP" if is_res is True else "未知"))
+        else (
+            "待核验"
+            if ipapi_info is None
+            else ("双 ISP 住宅" if is_dual else ("住宅 / ISP" if is_res is True else "商业/未知"))
+        )
     )
 
     return IpPurityInfo(
@@ -609,10 +625,12 @@ def check_timezone_status(
     geo_timezone: str | None = None,
     cdp_override_enabled: bool = False,
 ) -> dict[str, Any]:
-    """返回结构化时区一致性状态，用于 UI 分级展示与「一键对齐为 IP 时区」。"""
+    """返回结构化时区一致性状态，用于 UI 分级展示、一键对齐与 Desktop 硬门禁。"""
     geo_mismatch = bool(geo_timezone and geo_timezone.lower() != expected_iana.lower())
-    win_tz, mapped_iana = get_windows_timezone_iana()
-    host_mismatch = bool(win_tz and (not mapped_iana or mapped_iana.lower() != expected_iana.lower()))
+    host_chk = is_windows_tz_matching(expected_iana)
+    win_tz = host_chk["current_win_tz"]
+    mapped_iana = host_chk["current_iana"]
+    host_mismatch = bool(win_tz and not host_chk["ok"])
 
     if geo_mismatch:
         level = "warn"
@@ -620,10 +638,10 @@ def check_timezone_status(
     elif host_mismatch and not cdp_override_enabled:
         current_label = f"{win_tz} ({mapped_iana})" if mapped_iana else str(win_tz)
         level = "warn"
-        message = f"Windows 系统时区为 {current_label}，与目标时区 {expected_iana} 不同（建议开启 CDP 时区覆写）"
+        message = f"Windows 系统时区为 {current_label}，与目标时区 {expected_iana} 不同（建议开启 CDP 时区覆写或修改本机时区）"
     elif host_mismatch and cdp_override_enabled:
         level = "info"
-        message = f"Chrome/Edge 已通过 CDP 自动覆写为 {expected_iana}（仅 Claude Desktop 读系统时区）"
+        message = f"Chrome/Edge 已通过 CDP 自动覆写为 {expected_iana}；启动 Claude Desktop 需先将本机系统时区改为 {expected_iana}"
     else:
         level = "ok"
         message = ""
@@ -633,6 +651,7 @@ def check_timezone_status(
         "geo_mismatch": geo_mismatch,
         "geo_timezone": geo_timezone,
         "host_mismatch": host_mismatch,
+        "host_tz": host_chk,
         "message": message,
     }
 
@@ -801,5 +820,13 @@ def verify_account_egress(
         services=services,
     )
     if state_store:
-        state_store.set_last_check(account.account_id, result.to_state_dict())
+        payload = result.to_state_dict()
+        prev = state_store.load(account.account_id).get("last_check")
+        if isinstance(prev, dict) and prev.get("actual_ip") == actual_ip:
+            # 轻量 30s IP 巡检或启动前快检未重测纯净度/Claude 连通性时，保留同 IP 已有体检结果不被清空
+            if not include_purity and payload.get("purity") is None and prev.get("purity"):
+                payload["purity"] = prev["purity"]
+            if not include_services and not payload.get("services") and prev.get("services"):
+                payload["services"] = prev["services"]
+        state_store.set_last_check(account.account_id, payload)
     return result

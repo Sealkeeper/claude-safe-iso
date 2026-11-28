@@ -300,6 +300,9 @@ def build_browser_spec(
     final_cmd, sb_active, sb_name, sb_notes = _apply_sandbox_wrapper(
         account, global_cfg, cmd, workspace_dir=None, dry_run=dry_run
     )
+    # WFP 沙盒已激活且走 socks5 远端解析时，省略 --host-resolver-rules，消除 Chrome 顶部“Stability and security will suffer”吓人黄/灰条
+    if sb_active and global_cfg.browser_proxy_scheme == "socks5":
+        final_cmd = [a for a in final_cmd if not a.startswith("--host-resolver-rules=")]
     notes.extend(sb_notes)
 
     return LaunchSpec(

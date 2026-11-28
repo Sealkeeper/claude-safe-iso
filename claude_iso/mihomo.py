@@ -71,35 +71,42 @@ def build_mihomo_config(
     exit_name = f"exit-{account.account_id}"
     group_name = f"CHAIN-{account.account_id}"
 
-    relay_node = _normalize_proxy_node(account.relay, relay_name)
-    proxies_list: list[dict[str, Any]] = [relay_node]
+    proxies_list: list[dict[str, Any]] = []
     proxy_groups: list[dict[str, Any]] = []
-
-    if account.relay_fallbacks:
-        relay_names = [relay_name]
-        for idx, fb_raw in enumerate(account.relay_fallbacks, start=1):
-            fb_name = f"relay-{account.account_id}-fb{idx}"
-            proxies_list.append(_normalize_proxy_node(fb_raw, fb_name))
-            relay_names.append(fb_name)
-
-        relay_pool_name = f"RELAY-POOL-{account.account_id}"
-        pool_group: dict[str, Any] = {
-            "name": relay_pool_name,
-            "type": account.relay_strategy,
-            "proxies": relay_names,
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": 120,
-        }
-        if account.relay_strategy == "url-test":
-            pool_group["tolerance"] = 80
-        proxy_groups.append(pool_group)
-        dialer_target = relay_pool_name
-    else:
-        dialer_target = relay_name
-
     exit_node = _normalize_proxy_node(account.exit_proxy, exit_name)
-    # 关键：使用 Mihomo 原生 dialer-proxy 实现「中转节点/中转池 -> 静态住宅出口」两跳链式代理
-    exit_node["dialer-proxy"] = dialer_target
+
+    if account.use_relay:
+        relay_node = _normalize_proxy_node(account.relay, relay_name)
+        proxies_list.append(relay_node)
+
+        if account.relay_fallbacks:
+            relay_names = [relay_name]
+            for idx, fb_raw in enumerate(account.relay_fallbacks, start=1):
+                fb_name = f"relay-{account.account_id}-fb{idx}"
+                proxies_list.append(_normalize_proxy_node(fb_raw, fb_name))
+                relay_names.append(fb_name)
+
+            relay_pool_name = f"RELAY-POOL-{account.account_id}"
+            pool_group: dict[str, Any] = {
+                "name": relay_pool_name,
+                "type": account.relay_strategy,
+                "proxies": relay_names,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": 120,
+            }
+            if account.relay_strategy == "url-test":
+                pool_group["tolerance"] = 80
+            proxy_groups.append(pool_group)
+            dialer_target = relay_pool_name
+        else:
+            dialer_target = relay_name
+
+        # 关键：使用 Mihomo 原生 dialer-proxy 实现「中转节点/中转池 -> 静态住宅出口」两跳链式代理
+        exit_node["dialer-proxy"] = dialer_target
+    else:
+        # 单跳直连出口模式：不挂载 dialer-proxy，直接由本机 Mihomo 连接静态出口节点
+        exit_node.pop("dialer-proxy", None)
+
     proxies_list.append(exit_node)
 
     proxy_groups.append(
@@ -157,10 +164,12 @@ def write_mihomo_config(
     workdir = ensure_dir(global_cfg.runtime_dir / "mihomo" / account.account_id)
     config_path = workdir / "config.yaml"
     cfg_dict = build_mihomo_config(account, global_cfg, controller_secret=controller_secret)
-    header = (
-        f"# 自动生成，请勿手动提交 | account={account.account_id} "
-        f"| chain=relay-{account.account_id} -> exit-{account.account_id}\n"
+    chain_desc = (
+        f"relay-{account.account_id} -> exit-{account.account_id}"
+        if account.use_relay
+        else f"direct -> exit-{account.account_id}"
     )
+    header = f"# 自动生成，请勿手动提交 | account={account.account_id} | chain={chain_desc}\n"
     body = yaml.safe_dump(cfg_dict, sort_keys=False, allow_unicode=True)
     config_path.write_text(header + body, encoding="utf-8")
     return config_path

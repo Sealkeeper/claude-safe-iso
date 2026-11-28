@@ -469,10 +469,12 @@ def audit_account_connections(
 
     if relay_ips_override is not None:
         relay_ips = relay_ips_override
-    else:
+    elif account.use_relay:
         relay_ips = set(_resolve_relay_ips(str(account.relay.get("server", ""))))
         for fb in account.relay_fallbacks:
             relay_ips |= _resolve_relay_ips(str(fb.get("server", "")))
+    else:
+        relay_ips = set(_resolve_relay_ips(str(account.exit_proxy.get("server", ""))))
     allowed_mihomo_bootstrap = set(global_cfg.bootstrap_dns) | {"1.1.1.1", "1.0.0.1"}
 
     for conn in connections:
@@ -679,13 +681,27 @@ def collect_all_audits(
     enforce_kill: bool = False,
 ) -> list[AccountAudit]:
     """一次采集全系统 netstat、进程树、Docker 与运行中 Mihomo Controller 链路状态。"""
-    connections = collect_netstat_connections()
-    procs = snapshot_processes()
-    containers = _list_running_docker_containers()
+    # 先快速检查是否有任意账号处于运行中或已登记应用，全部待命时跳过昂贵的 netstat/docker 扫描
+    pre_states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    any_active = False
+    need_docker_check = False
+    for acc_id, account in app_cfg.accounts.items():
+        m_st = get_mihomo_status(account, state_store)
+        st = state_store.load(acc_id)
+        apps = st.get("apps") or []
+        if m_st["running"] or apps:
+            any_active = True
+        if any(isinstance(a, dict) and a.get("container_name") for a in apps):
+            need_docker_check = True
+        pre_states[acc_id] = (m_st, st)
+
+    connections = collect_netstat_connections() if any_active else []
+    procs = snapshot_processes() if any_active else {}
+    containers = _list_running_docker_containers() if need_docker_check else set()
     audits: list[AccountAudit] = []
 
     for acc_id, account in app_cfg.accounts.items():
-        mihomo_st = get_mihomo_status(account, state_store)
+        mihomo_st, state = pre_states[acc_id]
         if verify_running_ip and mihomo_st["running"]:
             verify_account_egress(
                 account,
@@ -694,7 +710,7 @@ def collect_all_audits(
                 include_purity=True,
                 include_services=True,
             )
-        state = state_store.load(acc_id)
+            state = state_store.load(acc_id)
 
         ctrl_snap: dict[str, Any] | None = None
         if mihomo_st["running"]:

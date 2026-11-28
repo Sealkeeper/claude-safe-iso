@@ -320,16 +320,33 @@ def save_account_profile(
         if profile.get("relay_tls"):
             relay_cfg["tls"] = True
 
-    exit_cfg: dict[str, Any] = {
-        "type": exit_type,
-        "server": f"${{{prefix}_EXIT_SERVER}}",
-        "port": int(profile["exit_port"]),
-        "username": f"${{{prefix}_EXIT_USER}}",
-        "password": f"${{{prefix}_EXIT_PASS}}",
-        "tls": bool(profile.get("exit_tls", False)),
-    }
-    if exit_type == "socks5":
-        exit_cfg["udp"] = bool(profile.get("exit_udp", True))
+    existing_exit = existing_acc.get("exit", {}) if isinstance(existing_acc, dict) else {}
+    if exit_type in ("socks5", "http"):
+        exit_cfg: dict[str, Any] = {
+            "type": exit_type,
+            "server": f"${{{prefix}_EXIT_SERVER}}",
+            "port": int(profile["exit_port"]),
+            "username": f"${{{prefix}_EXIT_USER}}",
+            "password": f"${{{prefix}_EXIT_PASS}}",
+            "tls": bool(profile.get("exit_tls", False)),
+        }
+        if exit_type == "socks5":
+            exit_cfg["udp"] = bool(profile.get("exit_udp", True))
+    else:
+        # 兼容从 Clash Verge 导入的 ss / trojan / vless / vmess / hysteria2 / tuic 住宅出口，保留全部透传字段
+        exit_cfg = (
+            dict(existing_exit)
+            if isinstance(existing_exit, dict) and str(existing_exit.get("type", "")).lower() == exit_type
+            else {"type": exit_type}
+        )
+        exit_cfg["type"] = exit_type
+        exit_cfg["server"] = f"${{{prefix}_EXIT_SERVER}}"
+        exit_cfg["port"] = int(profile["exit_port"])
+        if secrets_values.get("exit_pass", "").strip():
+            exit_cfg["password"] = f"${{{prefix}_EXIT_PASS}}"
+        if secrets_values.get("exit_user", "").strip():
+            exit_cfg["username"] = f"${{{prefix}_EXIT_USER}}"
+        exit_cfg["udp"] = bool(profile.get("exit_udp", exit_cfg.get("udp", True)))
 
     mihomo_port = int(profile["mihomo_port"])
     controller_port = int(profile["controller_port"])
@@ -378,6 +395,17 @@ def save_account_profile(
         "timezone": str(profile.get("timezone") or "America/Los_Angeles").strip(),
         "language": str(profile.get("language") or "en-US").strip(),
         "locale": str(profile.get("locale") or "en_US.UTF-8").strip(),
+        "use_relay": bool(profile.get("use_relay", existing_acc.get("use_relay", True))),
+        "relay_label": str(
+            profile.get("relay_label")
+            if "relay_label" in profile
+            else existing_acc.get("relay_label", "")
+        ).strip(),
+        "exit_label": str(
+            profile.get("exit_label")
+            if "exit_label" in profile
+            else existing_acc.get("exit_label", "")
+        ).strip(),
         "relay_strategy": str(
             profile.get("relay_strategy") or existing_acc.get("relay_strategy", "fallback")
         )
@@ -411,6 +439,10 @@ def save_account_profile(
         new_acc_block.pop("expected_country")
     if not new_acc_block.get("accent_color"):
         new_acc_block.pop("accent_color", None)
+    if not new_acc_block.get("relay_label"):
+        new_acc_block.pop("relay_label", None)
+    if not new_acc_block.get("exit_label"):
+        new_acc_block.pop("exit_label", None)
     if not fallbacks:
         new_acc_block.pop("relay_fallbacks")
 

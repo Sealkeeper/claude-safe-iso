@@ -76,6 +76,9 @@ class AccountConfig:
     claude_desktop: dict[str, Any]
     claude_code: dict[str, Any]
     block_datacenter_ip: bool = False
+    use_relay: bool = True
+    relay_label: str = ""
+    exit_label: str = ""
     relay_fallbacks: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     relay_strategy: str = "fallback"
     sandbox_mode: str = "auto"
@@ -394,26 +397,35 @@ def load_config(
                 raise ConfigError(f"端口冲突：{label} ({p}) 已被 {used_ports[p]} 占用。")
             used_ports[p] = label
 
+        use_relay = bool(raw_acc.get("use_relay", True))
         raw_relay = raw_acc.get("relay")
         raw_exit = raw_acc.get("exit")
-        if not isinstance(raw_relay, dict) or not raw_relay.get("type"):
+        if use_relay and (not isinstance(raw_relay, dict) or not raw_relay.get("type")):
             raise ConfigError(f"账号 {acc_id} 缺少合法的 relay 中转节点配置。")
         if not isinstance(raw_exit, dict) or not raw_exit.get("type"):
             raise ConfigError(f"账号 {acc_id} 缺少合法的 exit 静态住宅出口配置。")
 
         exit_type = str(raw_exit.get("type", "")).strip().lower()
-        if exit_type not in ("socks5", "http"):
-            raise ConfigError(f"账号 {acc_id} 的 exit.type 仅支持 socks5 或 http，当前：{exit_type!r}")
+        if exit_type not in ("socks5", "http", "ss", "trojan", "vless", "vmess", "hysteria2", "tuic"):
+            raise ConfigError(f"账号 {acc_id} 的 exit.type 不受支持：{exit_type!r}")
 
-        _audit_plaintext_secrets(raw_relay, acc_id, "relay", warnings)
+        if use_relay and isinstance(raw_relay, dict):
+            _audit_plaintext_secrets(raw_relay, acc_id, "relay", warnings)
         _audit_plaintext_secrets(raw_exit, acc_id, "exit", warnings)
 
         unresolved: list[str] = []
         placeholders: list[str] = []
-        relay = _interpolate_value(raw_relay, secrets, f"{acc_id}.relay", unresolved, placeholders)
+        if use_relay and isinstance(raw_relay, dict):
+            relay = _interpolate_value(raw_relay, secrets, f"{acc_id}.relay", unresolved, placeholders)
+        elif isinstance(raw_relay, dict):
+            _ign_u: list[str] = []
+            _ign_p: list[str] = []
+            relay = _interpolate_value(raw_relay, secrets, f"{acc_id}.relay", _ign_u, _ign_p)
+        else:
+            relay = {}
         exit_proxy = _interpolate_value(raw_exit, secrets, f"{acc_id}.exit", unresolved, placeholders)
 
-        if "port" not in relay or "server" not in relay:
+        if use_relay and ("port" not in relay or "server" not in relay):
             raise ConfigError(f"账号 {acc_id} 的 relay 必须包含 server 与 port。")
         if "port" not in exit_proxy or "server" not in exit_proxy:
             raise ConfigError(f"账号 {acc_id} 的 exit 必须包含 server 与 port。")
@@ -424,12 +436,21 @@ def load_config(
         fallbacks: list[dict[str, Any]] = []
         for idx, fb_raw in enumerate(raw_fallbacks):
             if not isinstance(fb_raw, dict) or not fb_raw.get("type"):
-                raise ConfigError(f"账号 {acc_id} 的 relay_fallbacks[{idx}] 缺少合法的 type。")
-            _audit_plaintext_secrets(fb_raw, acc_id, f"relay_fallbacks[{idx}]", warnings)
-            fb_resolved = _interpolate_value(
-                fb_raw, secrets, f"{acc_id}.relay_fallbacks[{idx}]", unresolved, placeholders
-            )
-            if "port" not in fb_resolved or "server" not in fb_resolved:
+                if use_relay:
+                    raise ConfigError(f"账号 {acc_id} 的 relay_fallbacks[{idx}] 缺少合法的 type。")
+                continue
+            if use_relay:
+                _audit_plaintext_secrets(fb_raw, acc_id, f"relay_fallbacks[{idx}]", warnings)
+                fb_resolved = _interpolate_value(
+                    fb_raw, secrets, f"{acc_id}.relay_fallbacks[{idx}]", unresolved, placeholders
+                )
+            else:
+                _fb_u: list[str] = []
+                _fb_p: list[str] = []
+                fb_resolved = _interpolate_value(
+                    fb_raw, secrets, f"{acc_id}.relay_fallbacks[{idx}]", _fb_u, _fb_p
+                )
+            if use_relay and ("port" not in fb_resolved or "server" not in fb_resolved):
                 raise ConfigError(f"账号 {acc_id} 的 relay_fallbacks[{idx}] 必须包含 server 与 port。")
             fallbacks.append(fb_resolved)
 
@@ -479,6 +500,9 @@ def load_config(
             block_datacenter_ip=bool(
                 raw_acc.get("block_datacenter_ip", global_cfg.block_datacenter_ip)
             ),
+            use_relay=use_relay,
+            relay_label=str(raw_acc.get("relay_label") or "").strip(),
+            exit_label=str(raw_acc.get("exit_label") or "").strip(),
             relay_fallbacks=tuple(fallbacks),
             relay_strategy=relay_strategy,
             sandbox_mode=sandbox_mode,

@@ -316,6 +316,31 @@ class VerifierTests(unittest.TestCase):
                 saved = store.load("acc1")
                 self.assertFalse(saved["last_check"]["ok"])
 
+                # 轻量复检（include_purity=False, include_services=False）在同 IP 下不应清空既有纯净度与 Claude 连通结果
+                store.set_last_check(
+                    "acc1",
+                    {
+                        "ok": True,
+                        "actual_ip": "203.0.113.11",
+                        "purity": {"trust_score": 88, "grade": "A", "ip_type": "住宅 / ISP"},
+                        "services": {"claude.ai": {"ok": True, "code": 200, "ms": 320}},
+                    },
+                )
+                with patch(
+                    "claude_iso.verifier.fetch_cloudflare_trace",
+                    return_value=({"ip": "203.0.113.11", "loc": "US", "colo": "SJC"}, "https://t", 80),
+                ):
+                    verify_account_egress(
+                        acc1,
+                        app_cfg.global_cfg,
+                        state_store=store,
+                        include_purity=False,
+                        include_services=False,
+                    )
+                preserved = store.load("acc1")["last_check"]
+                self.assertEqual(preserved["purity"]["trust_score"], 88)
+                self.assertTrue(preserved["services"]["claude.ai"]["ok"])
+
 
 class LauncherSpecTests(unittest.TestCase):
     def test_browser_desktop_docker_wsl_specs(self) -> None:
@@ -331,7 +356,10 @@ class LauncherSpecTests(unittest.TestCase):
             joined = " ".join(b_spec.command)
             self.assertIn("--proxy-server=socks5://127.0.0.1:17891", joined)
             self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", joined)
-            self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", joined)
+            if b_spec.sandbox_active:
+                self.assertNotIn("--host-resolver-rules=", joined)
+            else:
+                self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", joined)
             self.assertIn("--disable-quic", joined)
             self.assertIn("--lang=en-US", joined)
             self.assertEqual(b_spec.env["TZ"], "America/Los_Angeles")
@@ -850,6 +878,17 @@ class V10UpgradeTests(unittest.TestCase):
         self.assertLess(bad.trust_score or 100, 30)
         self.assertIn("冲突", bad.country_consensus or "")
 
+        # 3) 核心风控库 ipapi.is 缺失时绝不虚报 A 级住宅
+        degraded = aggregate_ip_purity_sources(
+            ipapi_data=None,
+            ipinfo_data={"country": "JP", "org": "AS18186 Nebula Global LLC"},
+            ipapi_com_data={"status": "success", "countryCode": "JP", "isp": "Nebula", "hosting": False, "proxy": False},
+        )
+        assert degraded is not None
+        self.assertLessEqual(degraded.trust_score or 100, 68)
+        self.assertEqual(degraded.grade, "C")
+        self.assertEqual(degraded.ip_type, "待核验")
+
     def test_sandboxie_wfp_ini_and_launch_wrapping(self) -> None:
         from claude_iso.sandboxie import render_sandboxie_section, wrap_command_with_sandboxie
         from claude_iso.utils import LauncherError
@@ -1028,7 +1067,7 @@ class V10UpgradeTests(unittest.TestCase):
                 auto_monitor=False,
             )
             boot = json.loads(bridge.getBootstrapState())
-            self.assertEqual(boot["version"], "1.1.0")
+            self.assertEqual(boot["version"], "1.2.0")
             self.assertIn("sandboxie", boot["detected"])
             self.assertIn("clash_verge", boot["detected"])
             self.assertIn("local_proxy", boot["detected"])
@@ -1108,7 +1147,137 @@ class V11UxUpgradeTests(unittest.TestCase):
             cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
             app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
             ini_txt = render_sandboxie_section(app_cfg.get_account("acc1"), app_cfg.global_cfg)
-            self.assertIn("BorderColor=#60A5FA,ttl", ini_txt)
+            self.assertIn("BorderColor=#60A5FA,on,4", ini_txt)
+
+    def test_optional_relay_single_hop_config_mihomo_and_monitor(self) -> None:
+        from claude_iso.monitor import NetConnection, ProcInfo, audit_account_connections
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            # 关闭中转且把 relay 密码改成 CHANGE_ME_ 占位符：单跳模式不应报错也不应标未就绪
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc1"]["use_relay"] = False
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            sec_txt = sec_path.read_text(encoding="utf-8")
+            sec_path.write_text(
+                sec_txt.replace("RELAY_PASS_ACC1", "CHANGE_ME_RELAY_PASS"),
+                encoding="utf-8",
+            )
+
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            self.assertFalse(acc1.use_relay)
+            acc1.ensure_secrets_ready()
+
+            mc = build_mihomo_config(acc1, app_cfg.global_cfg, controller_secret="sec")
+            self.assertEqual([p["name"] for p in mc["proxies"]], ["exit-acc1"])
+            self.assertNotIn("dialer-proxy", mc["proxies"][0])
+            self.assertEqual(mc["rules"], ["MATCH,CHAIN-acc1"])
+
+            # 单跳模式下，Mihomo 直连 exit 服务器 IP（198.51.100.11）不应触发异常告警
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+            store.set_mihomo("acc1", {"pid": 5001, "port": 17891})
+            procs = {5001: ProcInfo(pid=5001, ppid=1, name="mihomo.exe", cmdline="mihomo.exe")}
+            conns = [
+                NetConnection(
+                    proto="TCP",
+                    local_ip="192.168.1.5",
+                    local_port=52000,
+                    remote_ip="198.51.100.11",
+                    remote_port=1080,
+                    state="ESTABLISHED",
+                    pid=5001,
+                )
+            ]
+            audit = audit_account_connections(
+                acc1,
+                app_cfg.global_cfg,
+                store.load("acc1"),
+                {"running": True, "pid": 5001, "port": 17891},
+                conns,
+                procs,
+            )
+            self.assertEqual(audit.mihomo_warnings, [])
+
+    def test_desktop_hard_timezone_gate_blocks_mismatch_and_allows_match(self) -> None:
+        import os
+
+        from claude_iso.utils import is_windows_tz_matching
+
+        with patch("claude_iso.utils.get_windows_timezone_iana", return_value=("China Standard Time", "Asia/Shanghai")):
+            bad = is_windows_tz_matching("America/Los_Angeles")
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["target_win_tz"], "Pacific Standard Time")
+            self.assertIn("tzutil /s", bad["command"])
+
+        with patch("claude_iso.utils.get_windows_timezone_iana", return_value=("Pacific Standard Time", "America/Los_Angeles")):
+            good = is_windows_tz_matching("America/Los_Angeles")
+            self.assertTrue(good["ok"])
+
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        from claude_iso.gui import DesktopBridge
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            bridge = DesktopBridge(
+                parent_window=None,
+                config_path=cfg_path,
+                secrets_path=sec_path,
+                auto_monitor=False,
+            )
+            emitted: list[dict[str, object]] = []
+            bridge.actionFinished.connect(lambda s: emitted.append(json.loads(s)))
+            with patch("claude_iso.utils.get_windows_timezone_iana", return_value=("China Standard Time", "Asia/Shanghai")):
+                chk_res = json.loads(bridge.checkDesktopTimezone("acc1"))
+                self.assertFalse(chk_res["ok"])
+                bridge.runAction(json.dumps({"action": "launch", "account_id": "acc1", "target": "desktop"}))
+                app.processEvents()
+            self.assertTrue(emitted)
+            self.assertFalse(emitted[0]["ok"])
+            self.assertEqual(emitted[0]["detail"]["blocked_by"], "desktop_timezone")
+            bridge.shutdown()
+            app.processEvents()
+
+    def test_updater_semver_and_archive_overlay_preserves_user_files(self) -> None:
+        import io
+        import zipfile
+
+        from claude_iso.updater import _apply_archive_overlay, parse_semver, read_disk_version
+
+        self.assertGreater(parse_semver("v1.2.0"), parse_semver("1.1.9"))
+        self.assertEqual(parse_semver("1.1.0-rc1"), (1, 1, 0))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "claude_iso").mkdir()
+            (root / "claude_iso" / "__init__.py").write_text('__version__ = "1.1.0"\n', encoding="utf-8")
+            (root / "config").mkdir()
+            (root / "config" / "accounts.yaml").write_text("USER_ACCOUNTS_KEEP\n", encoding="utf-8")
+            (root / "config" / "secrets.env").write_text("USER_SECRET_KEEP=1\n", encoding="utf-8")
+            (root / "runtime").mkdir()
+            (root / "runtime" / "keep.txt").write_text("RUNTIME_KEEP", encoding="utf-8")
+
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("claude-safe-iso-main/claude_iso/__init__.py", '__version__ = "1.2.0"\n')
+                zf.writestr("claude-safe-iso-main/config/accounts.yaml", "OVERWRITE_ATTEMPT")
+                zf.writestr("claude-safe-iso-main/config/secrets.env", "OVERWRITE_SECRET")
+                zf.writestr("claude-safe-iso-main/config/accounts.example.yaml", "NEW_TEMPLATE")
+                zf.writestr("claude-safe-iso-main/runtime/keep.txt", "OVERWRITE_RUNTIME")
+
+            count, backup_name = _apply_archive_overlay(root, buf.getvalue())
+            self.assertEqual(count, 2)
+            self.assertTrue((root / "runtime" / "archives" / backup_name).is_file())
+            self.assertEqual(read_disk_version(root), "1.2.0")
+            # 验证用户本地配置、密钥与运行态 100% 未被覆盖
+            self.assertEqual((root / "config" / "accounts.yaml").read_text(encoding="utf-8"), "USER_ACCOUNTS_KEEP\n")
+            self.assertEqual((root / "config" / "secrets.env").read_text(encoding="utf-8"), "USER_SECRET_KEEP=1\n")
+            self.assertEqual((root / "runtime" / "keep.txt").read_text(encoding="utf-8"), "RUNTIME_KEEP")
+            self.assertEqual((root / "config" / "accounts.example.yaml").read_text(encoding="utf-8"), "NEW_TEMPLATE")
 
 
 if __name__ == "__main__":

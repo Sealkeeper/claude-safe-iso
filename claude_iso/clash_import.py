@@ -14,6 +14,13 @@ import yaml
 from .config import ConfigError, parse_env_file
 from .config_editor import _atomic_write_text_validated, _load_raw_yaml
 
+# 优先使用 libyaml C 加速解析器，大幅降低大订阅文件解析耗时
+_FAST_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _fast_yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_FAST_YAML_LOADER)
+
 SUPPORTED_RELAY_TYPES = {
     "ss",
     "trojan",
@@ -24,7 +31,7 @@ SUPPORTED_RELAY_TYPES = {
     "http",
     "socks5",
 }
-SUPPORTED_EXIT_TYPES = {"socks5", "http"}
+SUPPORTED_EXIT_TYPES = SUPPORTED_RELAY_TYPES
 MAX_RELAY_FALLBACKS = 6
 
 
@@ -65,7 +72,7 @@ def _iter_profile_entries(cv_dir: Path) -> list[dict[str, str]]:
     entries: list[dict[str, str]] = []
     if p_yaml.is_file():
         try:
-            data = yaml.safe_load(p_yaml.read_text(encoding="utf-8", errors="replace"))
+            data = _fast_yaml_load(p_yaml.read_text(encoding="utf-8", errors="replace"))
         except yaml.YAMLError:
             data = None
         items = data.get("items", []) if isinstance(data, dict) else []
@@ -105,7 +112,7 @@ def _load_profile_proxies(cv_dir: Path, profile_file: str) -> list[dict[str, Any
     target = (profiles_dir / profile_file).resolve()
     if target.parent != profiles_dir or not target.is_file():
         raise ConfigError(f"未找到指定的 Clash Verge 节点文件：{profile_file}")
-    data = yaml.safe_load(target.read_text(encoding="utf-8", errors="replace"))
+    data = _fast_yaml_load(target.read_text(encoding="utf-8", errors="replace"))
     if not isinstance(data, dict) or not isinstance(data.get("proxies"), list):
         raise ConfigError(f"配置文件 {profile_file} 不包含有效的 proxies 列表。")
     return [p for p in data["proxies"] if isinstance(p, dict)]
@@ -284,9 +291,14 @@ def import_clash_node_to_account(
 
     if role_norm == "relay":
         node_cfg, sec_updates = extract_node_with_secrets(selected, f"{acc_prefix}_RELAY")
+        acc_block["use_relay"] = True
+        acc_block["relay_label"] = node_name
         acc_block["relay"] = node_cfg
     elif role_norm == "exit":
         node_cfg, sec_updates = extract_node_with_secrets(selected, f"{acc_prefix}_EXIT")
+        if "username" not in node_cfg:
+            sec_updates.setdefault(f"{acc_prefix}_EXIT_USER", "")
+        acc_block["exit_label"] = node_name
         acc_block["exit"] = node_cfg
     else:
         fallbacks = list(acc_block.get("relay_fallbacks") or [])
@@ -296,6 +308,7 @@ def import_clash_node_to_account(
         fb_prefix = _next_fallback_prefix(acc_prefix, acc_block, env_map)
         node_cfg, sec_updates = extract_node_with_secrets(selected, fb_prefix)
         fallbacks.append(node_cfg)
+        acc_block["use_relay"] = True
         acc_block["relay_fallbacks"] = fallbacks
 
     _atomic_write_text_validated(config_path, secrets_path, raw_yaml, sec_updates)

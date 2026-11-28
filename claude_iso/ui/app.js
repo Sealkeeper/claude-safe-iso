@@ -7,8 +7,13 @@
     currentAccountId: null,
     currentView: "launchpad",
     codeBackend: "native",
+    webappBrowser: "chrome",
     relayMode: "remote",
     selectedAccent: "#D97757",
+    loadedAccountId: null,
+    accountFormDirty: false,
+    globalFormDirty: false,
+    forceNextFormRefresh: false,
     lastToastKey: "",
     lastToastAt: 0,
     busyCount: 0,
@@ -18,6 +23,126 @@
   const $ = (id) => document.getElementById(id);
   const esc = (v) =>
     String(v ?? "").replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+
+  function humanizeErrorText(raw) {
+    const txt = String(raw || "").trim();
+    const low = txt.toLowerCase();
+    if (!txt) return "连接失败，请检查节点配置";
+    if (low.includes("unexpected_eof_while_reading") || low.includes("eof occurred") || low.includes("bad gateway")) {
+      return "节点连接后被服务端断开（可能订阅过期、流量用完或节点失效）";
+    }
+    if (low.includes("407") || low.includes("proxy authentication")) {
+      return "代理账号或密码认证失败，请检查凭据";
+    }
+    if (low.includes("timed out") || low.includes("timeout") || low.includes("deadline exceeded")) {
+      return "连接节点超时无响应，建议更换节点";
+    }
+    if (low.includes("certificate_verify_failed") || low.includes("ssl:")) {
+      return "TLS 握手失败，请检查节点加密设置";
+    }
+    if (low.includes("10061") || low.includes("connection refused")) {
+      return "端口连接被拒绝，请检查代理地址与端口";
+    }
+    if (low.includes("无法通过代理") && low.includes("http")) {
+      return "当前节点无法连通检测服务器，请更换可用节点";
+    }
+    return txt;
+  }
+
+  function shortHostDisplay(host) {
+    const h = String(host || "").trim();
+    if (h.length <= 26) return h;
+    const parts = h.split(".");
+    if (parts.length >= 3) {
+      return parts.slice(-2).join(".");
+    }
+    return h.slice(0, 12) + "…" + h.slice(-10);
+  }
+
+  function openLogDrawer() {
+    const dock = $("logDock");
+    if (dock && !dock.classList.contains("open")) {
+      dock.classList.add("open");
+      if ($("logCaret")) $("logCaret").textContent = "日志 ▾";
+    }
+  }
+
+  function countryNameZh(code) {
+    const map = {
+      US: "美国",
+      JP: "日本",
+      GB: "英国",
+      UK: "英国",
+      SG: "新加坡",
+      DE: "德国",
+      FR: "法国",
+      KR: "韩国",
+      AU: "澳大利亚",
+      CA: "加拿大",
+      TW: "台湾",
+      HK: "香港",
+      NL: "荷兰",
+      CN: "中国",
+    };
+    const k = String(code || "").trim().toUpperCase();
+    return map[k] || k || "未知地区";
+  }
+
+  function tzCityZh(iana) {
+    const map = {
+      "Asia/Tokyo": "东京",
+      "Asia/Shanghai": "北京",
+      "Asia/Singapore": "新加坡",
+      "Asia/Seoul": "首尔",
+      "Asia/Taipei": "台北",
+      "America/Los_Angeles": "美西",
+      "America/New_York": "美东",
+      "America/Chicago": "美中",
+      "America/Denver": "山地",
+      "Europe/London": "伦敦",
+      "Europe/Berlin": "柏林",
+      "Europe/Paris": "巴黎",
+      "Australia/Sydney": "悉尼",
+    };
+    const raw = String(iana || "").trim();
+    return map[raw] || raw.split("/").pop().replace(/_/g, " ") || "未知";
+  }
+
+  function isSamplePlaceholderIp(ip) {
+    const s = String(ip || "").trim();
+    return !s || s.startsWith("203.0.113.");
+  }
+
+  function languageNameZh(lang) {
+    const map = {
+      "en-US": "美式英语",
+      "en-GB": "英式英语",
+      "ja-JP": "日语",
+      "de-DE": "德语",
+      "fr-FR": "法语",
+      "ko-KR": "韩语",
+      "en-SG": "新加坡英语",
+      "en-AU": "澳式英语",
+      "en-CA": "加式英语",
+      "nl-NL": "荷兰语",
+      "zh-TW": "繁体中文",
+      "zh-HK": "香港繁体",
+    };
+    const raw = String(lang || "").trim();
+    return map[raw] || raw || "默认语言";
+  }
+
+  function formatIpCompact(ip) {
+    const s = String(ip || "").trim();
+    if (!s) return "-";
+    // IPv4 直接完整清晰展示；超长 IPv6 自动压缩首尾，悬停看完整地址
+    if (!s.includes(":") || s.length <= 20) return s;
+    const parts = s.split(":").filter(Boolean);
+    if (parts.length >= 3) {
+      return `${parts[0]}:${parts[1]}::${parts[parts.length - 1]}`;
+    }
+    return s.slice(0, 12) + "…" + s.slice(-6);
+  }
 
   function showToast(msg, tone = "info") {
     const now = Date.now();
@@ -83,6 +208,12 @@
     document.querySelectorAll(".view").forEach((sec) => {
       sec.classList.toggle("active", sec.id === `view-${viewName}`);
     });
+    if (viewName === "account" && !state.accountFormDirty) {
+      populateAccountForm();
+      state.loadedAccountId = state.currentAccountId;
+    } else if (viewName === "settings" && !state.globalFormDirty) {
+      populateGlobalForm();
+    }
   }
 
   function renderSidebar() {
@@ -92,13 +223,11 @@
 
     const mOk = d.detected?.mihomo?.ok;
     const sbOk = d.detected?.sandboxie?.ok;
-    const dkOk = d.detected?.desktop?.ok;
-    $("sidebarEnvSummary").textContent =
-      (mOk ? "Mihomo" : "无Mihomo") +
-      " · " +
-      (sbOk ? "WFP沙盒" : "进程隔离") +
-      " · " +
-      (dkOk ? "Desktop" : "Web");
+    $("sidebarEnvSummary").textContent = mOk
+      ? sbOk
+        ? "安全隔离 · 沙盒保护中"
+        : "安全隔离 · 通道就绪"
+      : "缺少代理内核";
 
     const accounts = d.accounts || [];
     $("accountCount").textContent = String(accounts.length);
@@ -110,8 +239,9 @@
       const audit = (d.audits || {})[acc.account_id];
       if (audit && audit.has_critical_leak) totalCrit += 1;
 
-      const card = document.createElement("button");
-      card.type = "button";
+      const card = document.createElement("div");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
       card.className =
         "profile-card" +
         (acc.account_id === state.currentAccountId ? " active" : "") +
@@ -126,21 +256,42 @@
           ? "status-dot running"
           : "status-dot";
 
+      const delBtnHtml =
+        accounts.length > 1
+          ? `<button type="button" class="profile-del-btn" data-del-acc="${esc(acc.account_id)}" title="删除账号 ${esc(acc.account_id)}">×</button>`
+          : "";
+
+      const regionZh = countryNameZh(acc.expected_country);
+      const sideMeta = isSamplePlaceholderIp(acc.expected_exit_ip)
+        ? "待配置出口节点"
+        : acc.exit_label
+        ? `${acc.exit_label}`
+        : `${regionZh} · ${formatIpCompact(acc.expected_exit_ip)}`;
+
       card.innerHTML = `
         <div class="profile-top">
           <div class="profile-id-wrap">
             <span class="${dotCls}"></span>
             <span>${esc(acc.account_id)}</span>
           </div>
-          <span class="country-tag">${esc(acc.expected_country || acc.language)}</span>
+          <div class="profile-top-right">
+            <span class="country-tag">${esc(regionZh)}</span>
+            ${delBtnHtml}
+          </div>
         </div>
         <div class="profile-name">${esc(acc.display_name)}</div>
-        <div class="profile-meta mono">:${esc(acc.mihomo_port)} · ${esc(acc.expected_exit_ip)}</div>
+        <div class="profile-meta" title="端口 :${esc(acc.mihomo_port)} · 锁死 IP ${esc(acc.expected_exit_ip)}">${esc(sideMeta)}</div>
       `;
       card.addEventListener("click", () => {
         state.currentAccountId = acc.account_id;
         state.codeBackend = acc.claude_code?.backend || "native";
-        renderAll();
+        state.webappBrowser = (acc.browser?.default || "chrome").toLowerCase();
+        state.accountFormDirty = false;
+        renderAll(true);
+      });
+      card.querySelector("[data-del-acc]")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        confirmDeleteAccount(acc.account_id);
       });
       list.appendChild(card);
     });
@@ -157,7 +308,6 @@
     const chk = audit?.last_check || acc.last_check || null;
 
     $("heroTitle").textContent = `${acc.account_id} · ${acc.display_name}`;
-    $("heroLocalePill").textContent = `${acc.timezone} · ${acc.language}`;
     const accent = acc.accent_color || "#D97757";
     $("heroAccentDot").style.background = accent;
     $("heroAccentDot").style.boxShadow = `0 0 10px ${accent}99`;
@@ -169,133 +319,144 @@
       pill.textContent = "已禁用";
     } else if (running) {
       pill.className = "pill pill-ok";
-      pill.textContent = `安全通道运行中 :${acc.mihomo_port}`;
+      pill.textContent = "通道已开启";
+      pill.title = `独立本地通道端口 :${acc.mihomo_port}`;
     } else {
       pill.className = "pill pill-muted";
-      pill.textContent = `通道待命 :${acc.mihomo_port}`;
+      pill.textContent = "待命";
+      pill.title = `待命端口 :${acc.mihomo_port}`;
     }
 
-    $("btnHeroPrimary").textContent = running ? "多源五维体检" : "开启通道并体检";
+    $("btnHeroPrimary").textContent = running ? "网络体检" : "开启通道并体检";
     $("btnHeroStop").classList.toggle("hidden", !running);
 
     const sbInstalled = Boolean(state.data?.detected?.sandboxie?.ok);
     const sbMode = acc.sandbox_mode || "auto";
-    const sbPill = $("heroSandboxPill");
-    if (sbMode === "process") {
-      sbPill.className = "pill pill-muted";
-      sbPill.textContent = "进程隔离";
-    } else if (sbInstalled) {
-      sbPill.className = "pill pill-ok";
-      sbPill.textContent = `WFP 硬隔离 [${acc.sandbox_name || "Box"}]`;
-    } else {
-      sbPill.className = "pill pill-warn";
-      sbPill.textContent = sbMode === "sandboxie" ? "缺少 Sandboxie" : "降级进程隔离";
-    }
-
-    const cdpPill = $("heroCdpPill");
     const cdpSt = audit?.cdp_guard || acc.cdp_guard || {};
-    if (!acc.cdp_timezone_override) {
-      cdpPill.className = "pill pill-muted";
-      cdpPill.textContent = "CDP 时区关闭";
-    } else if (cdpSt.connected) {
-      cdpPill.className = "pill pill-ok";
-      cdpPill.textContent = `CDP 时区已注入 (${cdpSt.applied_count || 1})`;
-    } else {
-      cdpPill.className = "pill pill-soft";
-      cdpPill.textContent = `CDP 待命 :${acc.cdp_port}`;
+    const shortTz = tzCityZh(acc.timezone);
+    const shortLang = languageNameZh(acc.language);
+    const shieldPill = $("heroShieldPill");
+    const shieldLabel =
+      sbMode === "process"
+        ? "基础隔离"
+        : sbInstalled
+        ? "沙盒保护"
+        : sbMode === "sandboxie"
+        ? "缺沙盒组件"
+        : "基础隔离";
+    shieldPill.className = sbMode !== "process" && sbInstalled ? "pill pill-ok" : "pill pill-soft";
+    shieldPill.textContent = `${shieldLabel} · ${shortTz}时区 · ${shortLang}`;
+    shieldPill.title =
+      `沙盒: ${acc.sandbox_name || "-"} | 时区: ${acc.timezone} | 语言: ${acc.language} | DNS: 禁本机解析 · 出口远端解析 | WebRTC: 禁非代理 UDP`;
+
+    const useRelay = acc.use_relay !== false;
+    const regionLabel = countryNameZh(chk?.loc || acc.expected_country);
+    const exitNameShort = acc.exit_label || regionLabel;
+    const chainTip = useRelay
+      ? `双跳链路：${acc.relay_label || (acc.relay?.type || "中转")} → ${acc.exit_label || (acc.exit?.type || "出口")} | 锁死 IP：${acc.expected_exit_ip}`
+      : `单跳直连：${acc.exit_label || (acc.exit?.type || "出口")} | 锁死 IP：${acc.expected_exit_ip}`;
+
+    const hopBadge = $("metricHopBadge");
+    if (hopBadge) {
+      hopBadge.textContent = useRelay ? "双跳中转" : "单跳直连";
+      hopBadge.title = chainTip;
     }
 
-    const killPill = $("heroKillPill");
-    if (acc.kill_switch_enabled) {
-      killPill.className = "pill pill-ok";
-      killPill.textContent = `Kill Switch (${state.data?.global?.kill_switch_action || "stop_mihomo"})`;
-    } else {
-      killPill.className = "pill pill-muted";
-      killPill.textContent = "Kill Switch 关闭";
-    }
-
-    const relayType = acc.relay?.type || "?";
-    const fbCount = (acc.relay_fallbacks || []).length;
-    const relayLabel = fbCount > 0 ? `中转池 ${relayType}+${fbCount}备 (${acc.relay_strategy || "fallback"})` : `中转 ${relayType}`;
-    const poolNow = audit?.relay_pool_now ? ` → ${audit.relay_pool_now}` : "";
-    const exitType = acc.exit?.type || "?";
-    const sel = audit?.mihomo_selected_proxy ? ` (${audit.mihomo_selected_proxy})` : "";
-    $("heroChainFlow").innerHTML = `
-      <span class="chain-hop">本机 :${esc(acc.mihomo_port)}</span>
-      <span class="chain-arrow">→</span>
-      <span class="chain-hop">${esc(relayLabel)}${esc(poolNow)}</span>
-      <span class="chain-arrow">→</span>
-      <span class="chain-hop">静态住宅 ${esc(exitType)}${esc(sel)}</span>
-      <span class="chain-arrow">→</span>
-      <span class="chain-hop lock">锁死 ${esc(acc.expected_exit_ip)}</span>
-    `;
-
-    // 指标 1：出口 IP
+    // 指标 1：统一展示节点名 + 具体出口 IP（IPv4 完整展示，超长 IPv6 自动紧凑缩写，悬停看完整链路与 IP）
     if (!chk) {
-      $("metricExitIp").textContent = "尚未体检";
+      $("metricExitIp").textContent = isSamplePlaceholderIp(acc.expected_exit_ip)
+        ? "待配置"
+        : formatIpCompact(acc.expected_exit_ip);
       $("metricExitIp").style.color = "var(--warn)";
-      $("metricExitSub").textContent = `锁死期望：${acc.expected_exit_ip}`;
+      $("metricExitIp").title = isSamplePlaceholderIp(acc.expected_exit_ip) ? "" : chainTip;
+      $("metricExitSub").textContent = isSamplePlaceholderIp(acc.expected_exit_ip)
+        ? "请先在「账号与代理」选出口"
+        : `${exitNameShort} · 待体检`;
+      $("metricExitSub").title = chainTip;
     } else if (chk.ok) {
-      $("metricExitIp").textContent = `${chk.actual_ip || "-"} ✓`;
+      $("metricExitIp").textContent = `${formatIpCompact(chk.actual_ip)} ✓`;
       $("metricExitIp").style.color = "var(--ok)";
-      $("metricExitSub").textContent = `${chk.loc || "-"} / ${chk.colo || "-"} · ${chk.latency_ms ?? "-"} ms`;
+      $("metricExitIp").title = `当前出口 IP：${chk.actual_ip || "-"} | ${chainTip}`;
+      $("metricExitSub").textContent =
+        chk.latency_ms != null ? `${exitNameShort} · ${chk.latency_ms} ms` : `${exitNameShort} · 线路正常`;
+      $("metricExitSub").title = `${chainTip} | 实测 IP：${chk.actual_ip || "-"}`;
     } else {
-      $("metricExitIp").textContent = chk.actual_ip ? `拦截 ${chk.actual_ip}` : "校验失败";
+      $("metricExitIp").textContent = chk.actual_ip ? `拦截 ${formatIpCompact(chk.actual_ip)}` : "连接未通过";
       $("metricExitIp").style.color = "var(--bad)";
-      $("metricExitSub").textContent = chk.reason || "与锁死 IP 不一致";
+      $("metricExitIp").title = chk.actual_ip ? `当前检测到 IP：${chk.actual_ip}` : chainTip;
+      const rawReason = chk.reason || "与锁死 IP 不一致";
+      const friendly = humanizeErrorText(rawReason);
+      $("metricExitSub").textContent = friendly;
+      $("metricExitSub").title = friendly;
     }
 
-    // 指标 2：纯净度
+    // 指标 2：纯净度（已合并到「网页独立窗 · 检测 IP 与防漏」，保留容错防御）
     const purity = chk?.purity || null;
-    const hasBreakdown = Boolean(purity && Array.isArray(purity.breakdown) && purity.breakdown.length > 0);
-    $("btnPurityDetail").classList.toggle("hidden", !hasBreakdown);
-    if (purity && purity.trust_score != null) {
-      const sc = Number(purity.trust_score);
-      const grade = purity.grade || (sc >= 85 ? "A" : sc >= 70 ? "B" : sc >= 50 ? "C" : "D");
-      $("metricPurity").innerHTML = `<span class="grade-badge grade-${esc(grade)}">${esc(grade)}</span>${sc} / 100 · ${esc(purity.ip_type || "未知")}`;
-      $("metricPurity").style.color = sc >= 75 ? "var(--ok)" : sc >= 50 ? "var(--warn)" : "var(--bad)";
-      $("metricPurityBar").style.width = `${Math.max(0, Math.min(100, sc))}%`;
-      const cons = purity.country_consensus ? `共识 ${purity.country_consensus}` : "";
-      $("metricPuritySub").textContent = [purity.asn, purity.org, cons].filter(Boolean).join(" · ") || "-";
-    } else {
-      $("metricPurity").textContent = "--";
-      $("metricPurity").style.color = "var(--text-muted)";
-      $("metricPurityBar").style.width = "0%";
-      $("metricPuritySub").textContent = "点击「体检」获取多源住宅评分";
+    if ($("metricPurity")) {
+      const hasBreakdown = Boolean(purity && Array.isArray(purity.breakdown) && purity.breakdown.length > 0);
+      $("btnPurityDetail")?.classList.toggle("hidden", !hasBreakdown);
+      if (purity && purity.trust_score != null) {
+        const sc = Number(purity.trust_score);
+        const grade = purity.grade || (sc >= 85 ? "A" : sc >= 70 ? "B" : sc >= 50 ? "C" : "D");
+        $("metricPurity").innerHTML = `<span class="grade-badge grade-${esc(grade)}">${esc(grade)}</span>${sc} 分 · ${esc(purity.ip_type || "未知")}`;
+        $("metricPurity").style.color = sc >= 75 ? "var(--ok)" : sc >= 50 ? "var(--warn)" : "var(--bad)";
+        if ($("metricPurityBar")) $("metricPurityBar").style.width = `${Math.max(0, Math.min(100, sc))}%`;
+        if ($("metricPuritySub")) $("metricPuritySub").textContent = purity.org || "-";
+      }
     }
 
-    // 指标 3：Claude 连通
+    // 指标 3：Claude 访问
     const svcs = chk?.services || {};
     const svcKeys = Object.keys(svcs);
     if (svcKeys.length > 0) {
       const allOk = svcKeys.every((k) => svcs[k]?.ok);
-      $("metricClaude").textContent = allOk ? "全部可达" : "部分异常";
+      const webMs = svcs["claude.ai"]?.ms;
+      $("metricClaude").textContent = allOk ? "访问正常" : "访问异常";
       $("metricClaude").style.color = allOk ? "var(--ok)" : "var(--warn)";
-      $("metricClaudeSub").textContent = svcKeys
-        .map((k) => `${k.split(".")[0]} ${svcs[k]?.ok ? (svcs[k].ms ?? "-") + "ms" : "FAIL"}`)
-        .join(" · ");
+      $("metricClaudeSub").textContent = allOk
+        ? (webMs != null ? `网页与接口畅通 · ${webMs} ms` : "网页与接口均已连通")
+        : "部分服务连接失败，请换节点";
+      $("metricClaudeSub").title = svcKeys
+        .map((k) => `${k}: ${svcs[k]?.ok ? (svcs[k].ms ?? "-") + "ms" : "FAIL"}`)
+        .join(" | ");
     } else {
       $("metricClaude").textContent = "待检测";
       $("metricClaude").style.color = "var(--text-secondary)";
-      $("metricClaudeSub").textContent = "claude.ai · api.anthropic.com";
+      $("metricClaudeSub").textContent = "点击「网络体检」测速";
+      $("metricClaudeSub").title = "";
     }
 
-    // 指标 4：防漏审计
+    // 指标 4：隐私防漏
     if (audit) {
       const crit = (audit.tcp_leaks?.length || 0) + (audit.udp_leaks || []).filter((f) => f.severity === "CRITICAL").length;
       const warn = (audit.tun_warnings?.length || 0) + (audit.udp_leaks || []).filter((f) => f.severity !== "CRITICAL").length + (audit.mihomo_warnings?.length || 0);
       if (crit > 0) {
-        $("metricLeak").textContent = `发现泄露 (${crit})`;
+        $("metricLeak").textContent = `发现直连风险 (${crit})`;
         $("metricLeak").style.color = "var(--bad)";
-        $("metricLeakSub").textContent = `公网直连 TCP:${audit.tcp_leaks.length} · UDP:${audit.udp_leaks.length}`;
+        $("metricLeakSub").textContent = "存在绕过代理的连接，请看安全监控";
       } else if (warn > 0) {
         $("metricLeak").textContent = `需关注 (${warn})`;
         $("metricLeak").style.color = "var(--warn)";
-        $("metricLeakSub").textContent = `TUN 串流:${audit.tun_fake_ip_count} · 代理 TCP:${audit.proxied_tcp_count}`;
+        $("metricLeakSub").textContent = "建议关闭系统全局代理避免串流";
       } else {
-        $("metricLeak").textContent = "CLEAN 无泄露";
+        $("metricLeak").textContent = "安全无泄露";
         $("metricLeak").style.color = "var(--ok)";
-        $("metricLeakSub").textContent = `代理 TCP:${audit.proxied_tcp_count} · TUN:0 · mDNS:${audit.mdns_udp_count}`;
+        $("metricLeakSub").textContent = "DNS 与本地网络已隔离";
+      }
+      $("metricLeakSub").title = `代理连接 ${audit.proxied_tcp_count} · 串流 ${audit.tun_fake_ip_count}`;
+    }
+
+    // 实时安全护航安心条（通俗简短，不再拼长串 IPv6 和术语）
+    const liveBanner = $("shieldLiveBanner");
+    if (liveBanner) {
+      const showLive = Boolean(running && chk?.ok && !(audit && audit.has_critical_leak));
+      liveBanner.classList.toggle("hidden", !showLive);
+      if (showLive) {
+        const locZh = countryNameZh(chk.loc || acc.expected_country);
+        const sbTxt = sbMode !== "process" && sbInstalled ? "沙盒独立运行" : "独立通道运行";
+        $("shieldLiveText").textContent =
+          `安全隔离已就绪：${locZh}出口已锁定 · ${sbTxt} · ${shortTz}时区 · ${shortLang} · DNS 与 WebRTC 已防护`;
+        $("shieldLiveText").title = `出口 IP：${chk.actual_ip} | 沙盒：${acc.sandbox_name} | 时区：${acc.timezone} | 语言：${acc.language}`;
       }
     }
 
@@ -331,12 +492,50 @@
     $("chipDesktop").classList.toggle("hidden", desktopProcs === 0);
     $("chipDesktop").textContent = `运行中 · ${desktopProcs} 进程`;
 
+    document.querySelectorAll("#webappBrowserSeg .seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.bkind === state.webappBrowser);
+    });
+
     const dkInfo = state.data?.detected?.desktop;
-    $("desktopBinMeta").textContent = dkInfo?.ok ? `已识别 ${dkInfo.name}` : "未配置路径";
-    $("desktopCardSub").textContent =
-      tzSt?.level === "info"
-        ? "Windows 原生客户端 · 独立 UserData / AppData（注：Desktop 读系统时区）"
-        : "Windows 原生客户端 · 独立 UserData / Cache / AppData";
+    $("desktopBinMeta").textContent = dkInfo?.ok ? "客户端已就绪" : "未检测到桌面端";
+    $("desktopBinMeta").title = dkInfo?.path || "";
+    $("desktopCardSub").textContent = "Windows 桌面客户端 · 独立账号数据 · 需先对齐电脑时区";
+
+    const hostTz = tzSt?.host_tz || null;
+    const dkBanner = $("desktopTzBanner");
+    if (dkBanner && hostTz) {
+      dkBanner.classList.remove("hidden");
+      if (hostTz.ok) {
+        dkBanner.className = "desktop-tz-banner ok";
+        const restoreBtn = hostTz.is_host_china
+          ? ""
+          : `<button type="button" class="btn btn-subtle btn-sm" id="btnRestoreBeijingTz">恢复北京</button>`;
+        dkBanner.innerHTML = `
+          <span title="本机系统时区已对齐 ${esc(hostTz.target_iana)}">✓ 系统时区已对齐 <strong class="mono">${esc(hostTz.target_iana)}</strong></span>
+          ${restoreBtn}
+        `;
+        $("btnRestoreBeijingTz")?.addEventListener("click", () => {
+          callBridgeAction("set_windows_tz", { win_tz_id: "China Standard Time" });
+        });
+      } else {
+        const curShort = (hostTz.current_iana || hostTz.current_win_tz || "未知").split("/").pop();
+        const tgtShort = (hostTz.target_iana || "-").split("/").pop();
+        dkBanner.className = "desktop-tz-banner bad";
+        dkBanner.innerHTML = `
+          <span title="当前 ${esc(hostTz.current_iana || hostTz.current_win_tz)} → 目标 ${esc(hostTz.target_iana)}">时区未对齐：<strong class="mono">${esc(curShort)} → ${esc(tgtShort)}</strong></span>
+          <button type="button" class="btn btn-danger-soft btn-sm" id="btnOpenDesktopTzGuide">切换时区</button>
+        `;
+        $("btnOpenDesktopTzGuide")?.addEventListener("click", () => {
+          openDesktopTzGateModal({
+            account_id: acc.account_id,
+            target: "desktop",
+            ...hostTz,
+          });
+        });
+      }
+    } else if (dkBanner) {
+      dkBanner.classList.add("hidden");
+    }
   }
 
   function renderMonitor() {
@@ -360,24 +559,25 @@
       if (chk) {
         const sc = chk.purity?.trust_score;
         const scTxt = sc != null ? ` · ${sc}分` : "";
+        const ipShort = formatIpCompact(chk.actual_ip);
         chkHtml = chk.ok
-          ? `<span style="color:var(--ok)" class="mono">${esc(chk.actual_ip)} (${esc(chk.loc || "-")}${esc(scTxt)})</span>`
-          : `<span style="color:var(--bad)" class="mono">BLOCK ${esc(chk.actual_ip || "-")}</span>`;
+          ? `<span style="color:var(--ok)" class="mono" title="${esc(chk.actual_ip || "")}">${esc(ipShort)} (${esc(chk.loc || "-")}${esc(scTxt)})</span>`
+          : `<span style="color:var(--bad)" class="mono" title="${esc(chk.actual_ip || "")}">拦截 ${esc(ipShort)}</span>`;
       }
 
       const mHtml = a.mihomo_running
-        ? `<span style="color:var(--ok)" class="mono">UP :${esc(a.mihomo_port)} ${esc(a.mihomo_selected_proxy ? "→ " + a.mihomo_selected_proxy : "")}</span>`
-        : `<span style="color:var(--text-muted)" class="mono">DOWN :${esc(a.mihomo_port)}</span>`;
+        ? `<span style="color:var(--ok)" class="mono">运行中 :${esc(a.mihomo_port)}</span>`
+        : `<span style="color:var(--text-muted)" class="mono">未启动 :${esc(a.mihomo_port)}</span>`;
 
       const appsList = Object.entries(a.app_proc_summary || {}).map(([k, v]) => `${k}×${v}`);
       if (a.docker_running) appsList.push("docker");
       const appsHtml = appsList.length ? `<span style="color:var(--blue)">${esc(appsList.join(", "))}</span>` : `<span style="color:var(--text-muted)">-</span>`;
 
       const tunHtml = a.tun_fake_ip_count
-        ? `<span style="color:var(--warn)">落入×${esc(a.tun_fake_ip_count)}</span>`
+        ? `<span style="color:var(--warn)">串流×${esc(a.tun_fake_ip_count)}</span>`
         : `<span style="color:var(--ok)">0</span>`;
 
-      let leakHtml = `<span class="pill pill-ok">CLEAN${a.proxied_tcp_count ? " · 代理 " + a.proxied_tcp_count : ""}</span>`;
+      let leakHtml = `<span class="pill pill-ok">安全${a.proxied_tcp_count ? " · " + a.proxied_tcp_count : ""}</span>`;
       if (a.has_critical_leak) {
         leakHtml = `<span class="pill pill-bad">泄露 TCP:${a.tcp_leaks.length} UDP:${a.udp_leaks.length}</span>`;
       } else if ((a.all_findings || []).length > 0) {
@@ -388,7 +588,7 @@
       tr.innerHTML = `
         <td><strong>${esc(a.account_id)}</strong></td>
         <td>${mHtml}</td>
-        <td class="mono">${esc(a.expected_ip)}</td>
+        <td class="mono" title="${esc(a.expected_ip)}">${esc(formatIpCompact(a.expected_ip))}</td>
         <td>${chkHtml}</td>
         <td>${appsHtml}</td>
         <td>${tunHtml}</td>
@@ -520,18 +720,17 @@
     const localProxy = state.data?.detected?.local_proxy;
     const detBtn = $("btnPresetDetectedProxy");
     if (localProxy?.ok && localProxy.port) {
-      detBtn.classList.remove("hidden");
-      detBtn.textContent = `填入当前${localProxy.source || "系统代理"} (${localProxy.host}:${localProxy.port})`;
+      detBtn.textContent = `复用本机代理 (${localProxy.host}:${localProxy.port})`;
     } else {
-      detBtn.classList.add("hidden");
+      detBtn.textContent = "复用本机代理 (127.0.0.1:7897)";
     }
     $("f_enabled").checked = Boolean(acc.enabled);
     $("f_strict_ip").checked = Boolean(acc.strict_ip_lock);
     $("f_block_dc").checked = Boolean(acc.block_datacenter_ip);
     $("f_kill_switch").checked = Boolean(acc.kill_switch_enabled ?? true);
     $("f_cdp_tz").checked = Boolean(acc.cdp_timezone_override ?? true);
-    $("f_ipv6").checked = Boolean(acc.ipv6);
 
+    $("f_use_relay").checked = acc.use_relay !== false;
     const rType = (acc.relay?.type || "ss").toLowerCase();
     const rServer = sec.relay_server || "";
     state.relayMode = (rType === "http" || rType === "socks5") && (rServer === "127.0.0.1" || rServer === "localhost") ? "local" : "remote";
@@ -563,6 +762,8 @@
           <button type="button" class="btn-link danger-link" data-rm-fb="${fb.index}">移除</button>
         `;
         row.querySelector("[data-rm-fb]").addEventListener("click", () => {
+          state.forceNextFormRefresh = true;
+          state.accountFormDirty = false;
           state.bridge?.removeRelayFallback(acc.account_id, fb.index, (resStr) => {
             const res = JSON.parse(resStr);
             if (res.ok) showToast(`已移除备用中转 #${fb.index + 1}`, "warn");
@@ -581,9 +782,76 @@
     $("f_exit_udp").checked = Boolean(acc.exit?.udp ?? true);
     $("f_exit_tls").checked = Boolean(acc.exit?.tls ?? false);
 
-    $("f_browser_default").value = (acc.browser?.default || "chrome").toLowerCase();
     $("f_start_url").value = acc.browser?.start_url || "https://claude.ai";
     $("f_isolate_appdata").checked = Boolean(acc.claude_desktop?.isolate_appdata ?? true);
+    updateRelayEnabledUI();
+    renderQuickConfigSummaries();
+    if ($("exitTestResult")?.dataset.accountId && $("exitTestResult").dataset.accountId !== acc.account_id) {
+      $("exitTestResult").classList.add("hidden");
+    }
+  }
+
+  function updateRelayEnabledUI() {
+    const enabled = $("f_use_relay").checked;
+    $("relayPanelCard")?.classList.toggle("relay-disabled", !enabled);
+    $("relayQuickActions")?.classList.toggle("hidden", !enabled);
+    $("relayAdvDetails")?.classList.toggle("hidden", !enabled);
+    const titleEl = $("exitStepTitle");
+    if (titleEl) {
+      titleEl.textContent = enabled ? "第二跳：静态住宅出口" : "静态住宅出口（单跳直连）";
+    }
+  }
+
+  function renderQuickConfigSummaries() {
+    const useRelay = $("f_use_relay").checked;
+    const rType = ($("f_relay_type").value || "").toUpperCase();
+    const rSrv = $("f_relay_server").value.trim();
+    const rPort = $("f_relay_port").value.trim();
+    const rPass = $("f_relay_password").value.trim();
+    const acc = getCurrentAccount();
+    const fbCount = (acc?.relay_fallbacks || []).length;
+    const fbTxt = fbCount > 0 ? ` · +${fbCount} 备用` : "";
+    if (!useRelay) {
+      $("relayQuickSummary").textContent = "已关闭中转（单跳直连）· 流量将直接连接第 3 步出口节点";
+      $("relayQuickSummary").style.color = "var(--text-secondary)";
+    } else if (!rSrv) {
+      $("relayQuickSummary").textContent = "待选择第一跳中转（点右侧按钮一键设置，或关闭右上角开关直接单跳）";
+      $("relayQuickSummary").style.color = "var(--warn)";
+    } else if (rSrv === "127.0.0.1" || rSrv === "localhost") {
+      $("relayQuickSummary").textContent = `当前：复用本机代理 ${rType} ${rSrv}:${rPort}${fbTxt}`;
+      $("relayQuickSummary").style.color = "var(--ok)";
+    } else if (rPass.includes("CHANGE_ME_")) {
+      $("relayQuickSummary").textContent = `当前：${rType} ${rSrv}:${rPort}（密码仍为模板占位，请选节点、复用本机代理或关闭中转）`;
+      $("relayQuickSummary").style.color = "var(--warn)";
+    } else {
+      const rName = acc?.relay_label ? `${acc.relay_label} · ` : "";
+      $("relayQuickSummary").textContent = `当前中转：${rName}${rType} · ${shortHostDisplay(rSrv)}:${rPort}${fbTxt}`;
+      $("relayQuickSummary").title = `${rType} ${rSrv}:${rPort}`;
+      $("relayQuickSummary").style.color = "var(--ok)";
+    }
+
+    const eType = ($("f_exit_type").value || "socks5").toUpperCase();
+    const eSrv = $("f_exit_server").value.trim();
+    const ePort = $("f_exit_port").value.trim();
+    const eUser = $("f_exit_user").value.trim();
+    const ePass = $("f_exit_pass").value.trim();
+    const lockIp = $("f_expected_ip").value.trim();
+    const tz = $("f_timezone").value.trim();
+    const hasPlaceholder =
+      eSrv.includes("CHANGE_ME_") ||
+      ePass.includes("CHANGE_ME_") ||
+      ((eType === "HTTP" || eType === "SOCKS5") && eUser.includes("CHANGE_ME_"));
+    if (!eSrv || hasPlaceholder) {
+      $("exitQuickSummary").textContent = "待选择 Clash Verge 出口节点或粘贴静态住宅代理串";
+      $("exitQuickSummary").style.color = "var(--warn)";
+      $("exitQuickSummary").title = "";
+    } else {
+      const lockTxt = isSamplePlaceholderIp(lockIp) ? "尚未锁定真实 IP" : `已锁 ${formatIpCompact(lockIp)}`;
+      const eName = acc?.exit_label ? `${acc.exit_label} · ` : "";
+      $("exitQuickSummary").textContent = `已选出口：${eName}${eType} · ${shortHostDisplay(eSrv)}:${ePort} · ${lockTxt} · ${tz || "-"}`;
+      $("exitQuickSummary").title = `${eType} ${eSrv}:${ePort}`;
+      $("exitQuickSummary").style.color = "var(--ok)";
+    }
   }
 
   function populateGlobalForm() {
@@ -631,6 +899,24 @@
       sbHint.classList.add("miss");
       $("btnInstallSandboxie").classList.toggle("hidden", !sbDet.installer_path);
     }
+
+    const chips = $("envStatusChips");
+    if (chips) {
+      const items = [
+        { label: "Mihomo 代理", info: det.mihomo, fallback: "未检测到" },
+        { label: "Sandboxie WFP", info: sbDet, fallback: "进程隔离模式" },
+        { label: "Chrome / Edge", info: det.chrome?.ok ? det.chrome : det.edge, fallback: "未检测到浏览器" },
+        { label: "Claude Desktop", info: det.desktop, fallback: "仅网页独立窗" },
+      ];
+      chips.innerHTML = items
+        .map((it) => {
+          const ok = Boolean(it.info?.ok);
+          const dot = `<span class="status-dot ${ok ? "running" : ""}"></span>`;
+          const sub = ok ? (it.info.name || "已就绪") : it.fallback;
+          return `<div class="env-chip"><div class="env-chip-title">${dot}<span>${esc(it.label)}</span></div><div class="env-chip-sub mono" title="${esc(it.info?.path || "")}">${esc(sub)}</div></div>`;
+        })
+        .join("");
+    }
   }
 
   function renderAccentSwatches() {
@@ -646,18 +932,27 @@
       btn.title = hex;
       btn.addEventListener("click", () => {
         state.selectedAccent = hex.toUpperCase();
+        state.accountFormDirty = true;
         renderAccentSwatches();
       });
       row.appendChild(btn);
     });
   }
 
-  function renderAll() {
+  function renderAll(forceFormRefresh = false) {
     renderSidebar();
     renderLaunchpad();
     renderMonitor();
-    populateAccountForm();
-    populateGlobalForm();
+    const accChanged = state.loadedAccountId !== state.currentAccountId;
+    if (forceFormRefresh || accChanged || (!state.accountFormDirty && state.currentView !== "account")) {
+      populateAccountForm();
+      state.loadedAccountId = state.currentAccountId;
+      state.accountFormDirty = false;
+    }
+    if (forceFormRefresh || (!state.globalFormDirty && state.currentView !== "settings")) {
+      populateGlobalForm();
+      state.globalFormDirty = false;
+    }
   }
 
   // 弹窗工具
@@ -678,7 +973,111 @@
   }
 
   function closeModal() {
+    state.pendingTzGate = null;
     $("modalBackdrop").classList.add("hidden");
+  }
+
+  function openDesktopTzGateModal(info) {
+    if (!info) return;
+    state.pendingTzGate = info;
+    const curIana = info.current_iana || "未映射";
+    const curWin = info.current_win_tz || "未知";
+    const targetIana = info.target_iana || "-";
+    const targetWin = info.target_win_tz || "";
+    const targetZh = info.target_zh_label || targetIana;
+    const launchTarget = info.target || "desktop";
+
+    const bodyHtml = `
+      <div class="tz-gate-compare">
+        <div class="tz-gate-card cur">
+          <div class="tz-gate-card-label">当前本机时区</div>
+          <div class="tz-gate-card-val mono">${esc(curIana)}</div>
+          <div class="tz-gate-card-sub mono">${esc(curWin)}</div>
+        </div>
+        <div class="chain-arrow" style="font-size:18px;font-weight:700">→</div>
+        <div class="tz-gate-card target">
+          <div class="tz-gate-card-label">目标时区</div>
+          <div class="tz-gate-card-val mono">${esc(targetIana)}</div>
+          <div class="tz-gate-card-sub">${esc(targetZh)}</div>
+        </div>
+      </div>
+
+      <div class="tz-gate-section">
+        切换后可观察<strong>电脑桌面右下角任务栏时间</strong>是否同步变化，确认一致即可启动（用完可在桌面端卡片一键恢复北京）。
+      </div>
+    `;
+
+    const buttons = [{ label: "取消", cls: "btn-subtle", onClick: closeModal }];
+
+    if (targetWin) {
+      buttons.push({
+        label: "一键切换时区",
+        cls: "btn-secondary",
+        onClick: () => {
+          showToast("请在系统确认弹窗点「是」，切完看桌面右下角时间…", "info");
+          callBridgeAction("set_windows_tz", { win_tz_id: targetWin });
+        },
+      });
+    } else {
+      buttons.push({
+        label: "打开系统设置",
+        cls: "btn-secondary",
+        onClick: () => {
+          state.bridge?.openWindowsTimezoneSettings((resStr) => {
+            const r = JSON.parse(resStr);
+            if (!r.ok) showToast(r.error || "无法打开系统时区设置", "bad");
+          });
+        },
+      });
+    }
+
+    buttons.push({
+      label: "重新检测并启动",
+      cls: "btn-primary",
+      onClick: () => {
+        const accId = info.account_id || state.currentAccountId;
+        state.bridge?.checkDesktopTimezone(accId, (resStr) => {
+          const chk = JSON.parse(resStr);
+          if (chk.ok) {
+            closeModal();
+            showToast(`时区校验通过 (${chk.target_iana})，正在启动…`, "ok");
+            callBridgeAction("launch", { target: launchTarget });
+          } else {
+            showToast(`仍未对齐：当前为 ${chk.current_iana || chk.current_win_tz || "未知"}`, "bad");
+            openDesktopTzGateModal({ ...info, ...chk, target: launchTarget });
+          }
+        });
+      },
+    });
+
+    openModal("启动前需对齐本机时区", bodyHtml, buttons);
+  }
+
+  function confirmDeleteAccount(id) {
+    if (!id) return;
+    openModal(
+      "确认移除账号",
+      `<p style="margin:0;color:var(--text-secondary)">确定从 config/accounts.yaml 移除账号 <strong style="color:#fff">${esc(id)}</strong>？（不会删除历史 Profile 数据目录）</p>`,
+      [
+        { label: "取消", cls: "btn-subtle", onClick: closeModal },
+        {
+          label: "确认删除",
+          cls: "btn-danger-soft",
+          onClick: () => {
+            state.bridge?.deleteAccount(id, (resStr) => {
+              const res = JSON.parse(resStr);
+              if (res.ok) {
+                closeModal();
+                if (state.currentAccountId === id) state.currentAccountId = null;
+                showToast(`已移除账号 ${id}`, "warn");
+              } else {
+                showToast(res.error || "删除失败", "bad");
+              }
+            });
+          },
+        },
+      ]
+    );
   }
 
   function callBridgeAction(action, params = {}) {
@@ -711,32 +1110,51 @@
     $("btnHeroRestart").addEventListener("click", () => callBridgeAction("mihomo_restart"));
     $("btnHeroStop").addEventListener("click", () => callBridgeAction("mihomo_stop"));
     $("btnGoSetup").addEventListener("click", () => {
-      const acc = getCurrentAccount();
       switchView("account");
-      if (acc?.first_missing_input) {
-        setTimeout(() => {
-          const inp = $(acc.first_missing_input);
-          if (inp) {
-            inp.focus();
-            inp.scrollIntoView({ behavior: "smooth", block: "center" });
-          }
-        }, 60);
-      }
+      setTimeout(() => {
+        const inp = $("f_exit_quick_parse");
+        if (inp) {
+          inp.focus();
+          inp.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+      }, 60);
     });
     $("btnAlignTz").addEventListener("click", () => {
       const tz = $("btnAlignTz").dataset.targetTz;
       if (!tz || !state.currentAccountId) return;
       state.bridge?.alignAccountTimezone(state.currentAccountId, tz, (resStr) => {
         const res = JSON.parse(resStr);
-        if (res.ok) showToast(`已一键对齐时区为 ${res.timezone}`, "ok");
-        else showToast(res.error || "对齐失败", "bad");
+        if (res.ok) {
+          state.accountFormDirty = false;
+          populateAccountForm();
+          showToast(`已一键对齐时区为 ${res.timezone}`, "ok");
+        } else {
+          showToast(res.error || "对齐失败", "bad");
+        }
       });
     });
 
     // 启动台按钮
+    $("btnLaunchWebapp")?.addEventListener("click", () => {
+      callBridgeAction("launch", { target: "webapp", browser_kind: state.webappBrowser || "chrome" });
+    });
+    document.querySelectorAll("#webappBrowserSeg .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.webappBrowser = btn.dataset.bkind || "chrome";
+        document.querySelectorAll("#webappBrowserSeg .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.bkind === state.webappBrowser);
+        });
+      });
+    });
     document.querySelectorAll("[data-launch]").forEach((btn) => {
       btn.addEventListener("click", () => callBridgeAction("launch", { target: btn.dataset.launch }));
     });
+    $("btnOpenObservatory")?.addEventListener("click", () =>
+      callBridgeAction("open_egress_observatory", { browser_kind: state.webappBrowser || "chrome" })
+    );
+    $("btnShieldSelfTest")?.addEventListener("click", () =>
+      callBridgeAction("open_egress_observatory", { browser_kind: state.webappBrowser || "chrome" })
+    );
     $("btnStopAccount").addEventListener("click", () => callBridgeAction("stop_account"));
     $("btnStopAll").addEventListener("click", () => callBridgeAction("stop_all"));
 
@@ -775,7 +1193,7 @@
     });
 
     // IP 纯净度扣分明细弹窗
-    $("btnPurityDetail").addEventListener("click", () => {
+    $("btnPurityDetail")?.addEventListener("click", () => {
       const acc = getCurrentAccount();
       const chk = getCurrentAudit()?.last_check || acc?.last_check;
       const p = chk?.purity;
@@ -838,8 +1256,8 @@
       });
     });
 
-    // Clash Verge 一键节点导入弹窗
-    $("btnOpenClashImport").addEventListener("click", () => {
+    // Clash Verge 一键节点导入弹窗（支持从「第一跳中转」或「第二跳静态出口」入口打开）
+    const openClashImportModal = (defaultRole) => {
       const accId = state.currentAccountId;
       if (!accId) return;
       state.bridge?.listClashVergeNodes((resStr) => {
@@ -848,7 +1266,12 @@
           showToast(res.error || "未检测到本机 Clash Verge Rev 节点配置", "warn");
           return;
         }
-        const nodes = res.nodes || [];
+        const rawNodes = res.nodes || [];
+        // 选第二跳出口时，将本地独立配置（通常是住宅节点）排在前面方便一眼选到
+        const nodes =
+          defaultRole === "exit"
+            ? [...rawNodes].sort((a, b) => (a.profile_type === "local" ? 0 : 1) - (b.profile_type === "local" ? 0 : 1))
+            : rawNodes;
         const profiles = res.profiles || [];
         if (nodes.length === 0) {
           showToast("Clash Verge 中未发现可导入的有效节点", "warn");
@@ -857,11 +1280,15 @@
         const profOpts = [`<option value="">全部订阅 (${nodes.length})</option>`]
           .concat(profiles.map((p) => `<option value="${esc(p.file)}">${esc(p.name)} (${p.node_count})</option>`))
           .join("");
+        const modalTitle =
+          defaultRole === "exit"
+            ? `从 Clash Verge 选择第二跳出口 → ${accId}`
+            : `从 Clash Verge 选择第一跳中转 → ${accId}`;
         openModal(
-          `从 Clash Verge 导入节点 → ${accId}`,
+          modalTitle,
           `<div class="clash-toolbar">
              <select id="cvProfileFilter">${profOpts}</select>
-             <input type="text" id="cvSearchInput" placeholder="搜索节点名 / 协议 (ss, vless, http...)">
+             <input type="text" id="cvSearchInput" placeholder="搜索节点名 / 协议 (http, socks5, ss, vless...)">
            </div>
            <div class="clash-node-list" id="cvNodeList"></div>`,
           [{ label: "关闭", cls: "btn-subtle", onClick: closeModal }]
@@ -880,20 +1307,25 @@
           filtered.slice(0, 120).forEach((n) => {
             const row = document.createElement("div");
             row.className = "clash-node-row";
+            const btnsHtml =
+              defaultRole === "exit"
+                ? `<button type="button" class="btn btn-primary btn-sm" data-imp="exit">设为静态出口</button>
+                   <button type="button" class="btn btn-subtle btn-sm" data-imp="relay">设为主中转</button>`
+                : `<button type="button" class="btn btn-primary btn-sm" data-imp="relay">设为主中转</button>
+                   <button type="button" class="btn btn-subtle btn-sm" data-imp="fallback">+备用池</button>
+                   <button type="button" class="btn btn-secondary btn-sm" data-imp="exit">设为出口</button>`;
             row.innerHTML = `
               <div class="clash-node-info">
                 <div class="clash-node-name">${esc(n.name)}</div>
                 <div class="clash-node-meta mono">${esc(n.type.toUpperCase())} · ${esc(n.server_hint)}:${esc(n.port)} · ${esc(n.profile_name)}</div>
               </div>
-              <div class="clash-node-btns">
-                <button type="button" class="btn btn-primary btn-sm" data-imp="relay">设为主中转</button>
-                <button type="button" class="btn btn-subtle btn-sm" data-imp="fallback">+备用池</button>
-                ${n.can_exit ? `<button type="button" class="btn btn-secondary btn-sm" data-imp="exit">设为出口</button>` : ""}
-              </div>
+              <div class="clash-node-btns">${btnsHtml}</div>
             `;
             row.querySelectorAll("[data-imp]").forEach((b) => {
               b.addEventListener("click", () => {
                 const role = b.dataset.imp;
+                state.forceNextFormRefresh = true;
+                state.accountFormDirty = false;
                 state.bridge?.importClashNode(
                   JSON.stringify({
                     account_id: accId,
@@ -904,7 +1336,13 @@
                   (impStr) => {
                     const imp = JSON.parse(impStr);
                     if (imp.ok) {
-                      showToast(`已脱敏导入「${n.name}」到 ${accId}.${role}`, "ok");
+                      state.accountFormDirty = false;
+                      populateAccountForm();
+                      const tip =
+                        role === "exit"
+                          ? `已导入「${n.name}」为静态出口，点右上角「保存并自动锁定 IP/时区」即可生效`
+                          : `已脱敏导入「${n.name}」到 ${accId}.${role}`;
+                      showToast(tip, "ok");
                       if (role !== "fallback") closeModal();
                     } else {
                       showToast(imp.error || "导入失败", "bad");
@@ -920,7 +1358,9 @@
         $("cvSearchInput").addEventListener("input", renderList);
         renderList();
       });
-    });
+    };
+    $("btnOpenClashImport").addEventListener("click", () => openClashImportModal("relay"));
+    $("btnOpenClashImportExit").addEventListener("click", () => openClashImportModal("exit"));
 
     // 监控页
     $("btnAuditNow").addEventListener("click", () => state.bridge?.triggerAudit(false, false));
@@ -945,29 +1385,59 @@
         updateRelayFieldVisibility();
       });
     });
+    // 监听表单编辑态：防止 3s 后台防漏巡检刷新覆盖用户尚未保存的勾选或输入
+    const markAccountDirty = (e) => {
+      if (e.target && e.target.id !== "f_exit_quick_parse") {
+        state.accountFormDirty = true;
+      }
+    };
+    $("view-account")?.addEventListener("input", markAccountDirty);
+    $("view-account")?.addEventListener("change", markAccountDirty);
+    $("view-settings")?.addEventListener("input", () => { state.globalFormDirty = true; });
+    $("view-settings")?.addEventListener("change", () => { state.globalFormDirty = true; });
+
+    $("f_use_relay").addEventListener("change", () => {
+      state.accountFormDirty = true;
+      updateRelayEnabledUI();
+      renderQuickConfigSummaries();
+    });
     $("f_relay_type").addEventListener("change", updateRelayFieldVisibility);
     $("btnPresetDetectedProxy").addEventListener("click", () => {
       const lp = state.data?.detected?.local_proxy;
-      if (!lp?.ok) return;
-      $("f_relay_type").value = lp.scheme || "http";
-      $("f_relay_server").value = lp.host || "127.0.0.1";
-      $("f_relay_port").value = lp.port;
+      const scheme = lp?.ok ? (lp.scheme || "http") : "http";
+      const host = lp?.ok ? (lp.host || "127.0.0.1") : "127.0.0.1";
+      const port = lp?.ok ? lp.port : 7897;
+      state.relayMode = "local";
+      $("f_relay_type").value = scheme;
+      $("f_relay_server").value = host;
+      $("f_relay_port").value = port;
       $("f_relay_username").value = "";
       $("f_relay_password").value = "";
-      showToast(`已填入本机活跃代理 (${lp.host}:${lp.port})`, "ok");
+      state.accountFormDirty = true;
+      updateRelayFieldVisibility();
+      renderQuickConfigSummaries();
+      showToast(`已设为复用本机代理 (${host}:${port})`, "ok");
     });
     $("btnPresetVerge").addEventListener("click", () => {
+      state.relayMode = "local";
       $("f_relay_type").value = "http";
       $("f_relay_server").value = "127.0.0.1";
       $("f_relay_port").value = 7897;
       $("f_relay_password").value = "";
+      state.accountFormDirty = true;
+      updateRelayFieldVisibility();
+      renderQuickConfigSummaries();
       showToast("已填入本机 Clash Verge (127.0.0.1:7897)", "ok");
     });
     $("btnPreset7890").addEventListener("click", () => {
+      state.relayMode = "local";
       $("f_relay_type").value = "http";
       $("f_relay_server").value = "127.0.0.1";
       $("f_relay_port").value = 7890;
       $("f_relay_password").value = "";
+      state.accountFormDirty = true;
+      updateRelayFieldVisibility();
+      renderQuickConfigSummaries();
       showToast("已填入本机代理 (127.0.0.1:7890)", "ok");
     });
 
@@ -989,7 +1459,9 @@
         $("f_exit_tls").checked = Boolean(p.tls);
         $("f_exit_udp").checked = Boolean(p.udp);
         $("f_exit_quick_parse").value = "";
-        showToast(`已自动拆分填入 ${p.type.toUpperCase()} (${p.server}:${p.port})`, "ok");
+        state.accountFormDirty = true;
+        renderQuickConfigSummaries();
+        showToast(`已自动拆分填入 ${p.type.toUpperCase()} (${p.server}:${p.port})，可直接点右上角「保存并自动锁定」`, "ok");
       });
     };
     $("btnParseExitProxy").addEventListener("click", doParseExitProxy);
@@ -1033,7 +1505,8 @@
           language: $("f_language").value,
           locale: $("f_locale").value.trim(),
           allow_wsl_lan: Boolean(curAcc?.allow_wsl_lan ?? false),
-          ipv6: $("f_ipv6").checked,
+          ipv6: false,
+          use_relay: $("f_use_relay").checked,
           relay_strategy: $("f_relay_strategy").value,
           relay_type: $("f_relay_type").value,
           relay_port: Number($("f_relay_port").value),
@@ -1045,7 +1518,7 @@
           exit_port: Number($("f_exit_port").value),
           exit_udp: $("f_exit_udp").checked,
           exit_tls: $("f_exit_tls").checked,
-          browser_default: $("f_browser_default").value,
+          browser_default: state.webappBrowser || curAcc?.browser?.default || "chrome",
           browser_start_url: $("f_start_url").value.trim(),
           isolate_appdata: $("f_isolate_appdata").checked,
           code_backend: curAcc?.claude_code?.backend || "native",
@@ -1068,23 +1541,56 @@
 
     $("btnCfgSave").addEventListener("click", () => {
       const payload = buildAccountSavePayload();
+      state.forceNextFormRefresh = true;
       state.bridge?.saveAccount(JSON.stringify(payload), (resStr) => {
         const res = JSON.parse(resStr);
-        if (res.ok) showToast(`已保存 ${payload.account_id}（配置与密钥已分离落盘）`, "ok");
-        else showToast(res.error || "保存失败", "bad");
+        if (res.ok) {
+          state.accountFormDirty = false;
+          populateAccountForm();
+          showToast(`已保存 ${payload.account_id}（配置与密钥已分离落盘）`, "ok");
+        } else {
+          showToast(res.error || "保存失败", "bad");
+        }
       });
     });
 
     $("btnCfgSaveAndLock").addEventListener("click", () => {
       const payload = buildAccountSavePayload();
+      state.forceNextFormRefresh = true;
       state.bridge?.saveAccount(JSON.stringify(payload), (resStr) => {
         const res = JSON.parse(resStr);
         if (!res.ok) {
           showToast(res.error || "保存失败", "bad");
           return;
         }
+        state.accountFormDirty = false;
         showToast("已保存，正在试连并自动锁定真实出口 IP 与时区…", "info");
+        state.forceNextFormRefresh = true;
         callBridgeAction("probe_and_lock");
+      });
+    });
+
+    $("btnTestExit").addEventListener("click", () => {
+      const payload = buildAccountSavePayload();
+      const box = $("exitTestResult");
+      if (box) {
+        box.dataset.accountId = payload.account_id;
+        box.className = "exit-test-result testing";
+        box.innerHTML = `<div class="exit-test-title">正在测试出口节点（${payload.profile.use_relay ? "中转 + 出口双跳" : "单跳直连出口"}）…</div><div class="exit-test-sub">正在检测真实出口 IP、延迟、多源纯净度与 claude.ai 连通性（不会修改当前已锁定的 IP）</div>`;
+      }
+      state.forceNextFormRefresh = true;
+      state.bridge?.saveAccount(JSON.stringify(payload), (resStr) => {
+        const res = JSON.parse(resStr);
+        if (!res.ok) {
+          if (box) {
+            box.className = "exit-test-result bad";
+            box.innerHTML = `<div class="exit-test-title">配置校验未通过</div><div class="exit-test-sub">${esc(res.error || "保存失败")}</div>`;
+          }
+          showToast(res.error || "保存失败", "bad");
+          return;
+        }
+        state.accountFormDirty = false;
+        callBridgeAction("test_exit");
       });
     });
 
@@ -1120,33 +1626,9 @@
       setTimeout(() => $("newAccInput")?.focus(), 40);
     });
 
-    // 删除账号
+    // 删除账号（侧边栏快捷 × 与高级面板共用同一安全确认弹窗）
     $("btnCfgDelete").addEventListener("click", () => {
-      const id = state.currentAccountId;
-      if (!id) return;
-      openModal(
-        "确认移除账号",
-        `<p style="margin:0;color:var(--text-secondary)">确定从 config/accounts.yaml 移除账号 <strong style="color:#fff">${esc(id)}</strong>？（不会删除历史 Profile 数据目录）</p>`,
-        [
-          { label: "取消", cls: "btn-subtle", onClick: closeModal },
-          {
-            label: "确认删除",
-            cls: "btn-danger-soft",
-            onClick: () => {
-              state.bridge?.deleteAccount(id, (resStr) => {
-                const res = JSON.parse(resStr);
-                if (res.ok) {
-                  closeModal();
-                  state.currentAccountId = null;
-                  showToast(`已移除账号 ${id}`, "warn");
-                } else {
-                  showToast(res.error || "删除失败", "bad");
-                }
-              });
-            },
-          },
-        ]
-      );
+      if (state.currentAccountId) confirmDeleteAccount(state.currentAccountId);
     });
 
     // 全局设置
@@ -1159,6 +1641,29 @@
       });
     });
     $("btnOpenConfigDir").addEventListener("click", () => state.bridge?.openConfigDir());
+    $("appVersion")?.addEventListener("click", () => {
+      switchView("settings");
+      $("btnCheckUpdate")?.click();
+    });
+    $("btnCheckUpdate")?.addEventListener("click", () => {
+      const el = $("updateStatusText");
+      if (el) {
+        el.textContent = "正在连接 GitHub 检查最新版本…";
+        el.style.color = "var(--text-secondary)";
+      }
+      callBridgeAction("check_update");
+    });
+    $("btnDoUpdate")?.addEventListener("click", () => {
+      const el = $("updateStatusText");
+      if (el) {
+        el.textContent = "正在执行一键安全更新（保留 config/ 与 runtime/）…";
+        el.style.color = "var(--text-secondary)";
+      }
+      callBridgeAction("do_update");
+    });
+    $("btnRestartAfterUpdate")?.addEventListener("click", () => {
+      callBridgeAction("restart_app");
+    });
     $("btnInstallSandboxie").addEventListener("click", () => {
       state.bridge?.openSandboxieInstaller((resStr) => {
         const res = JSON.parse(resStr);
@@ -1183,10 +1688,16 @@
         block_datacenter_ip: $("g_block_dc").checked,
         minimize_to_tray: $("g_minimize_tray").checked,
       };
+      state.forceNextFormRefresh = true;
       state.bridge?.saveGlobalSettings(JSON.stringify(payload), (resStr) => {
         const res = JSON.parse(resStr);
-        if (res.ok) showToast("全局设置已保存", "ok");
-        else showToast(res.error || "保存失败", "bad");
+        if (res.ok) {
+          state.globalFormDirty = false;
+          populateGlobalForm();
+          showToast("全局设置已保存", "ok");
+        } else {
+          showToast(res.error || "保存失败", "bad");
+        }
       });
     });
 
@@ -1196,15 +1707,20 @@
     });
   }
 
-  function applyStatePayload(jsonStr) {
+  function applyStatePayload(jsonStr, forceFormRefresh = false) {
     const incoming = JSON.parse(jsonStr);
     state.data = incoming;
     const accounts = incoming.accounts || [];
     if (!state.currentAccountId || !accounts.some((a) => a.account_id === state.currentAccountId)) {
       state.currentAccountId = accounts[0]?.account_id || null;
-      if (accounts[0]) state.codeBackend = accounts[0].claude_code?.backend || "native";
+      if (accounts[0]) {
+        state.codeBackend = accounts[0].claude_code?.backend || "native";
+        state.webappBrowser = (accounts[0].browser?.default || "chrome").toLowerCase();
+      }
     }
-    renderAll();
+    const shouldForce = Boolean(forceFormRefresh || state.forceNextFormRefresh);
+    state.forceNextFormRefresh = false;
+    renderAll(shouldForce);
   }
 
   function initWebChannel() {
@@ -1215,7 +1731,7 @@
     new QWebChannel(window.qt.webChannelTransport, (channel) => {
       state.bridge = channel.objects.bridge;
 
-      state.bridge.stateUpdated.connect((jsonStr) => applyStatePayload(jsonStr));
+      state.bridge.stateUpdated.connect((jsonStr) => applyStatePayload(jsonStr, false));
       state.bridge.logAppended.connect((jsonStr) => {
         const item = JSON.parse(jsonStr);
         appendLog(item.level, item.message, item.ts);
@@ -1223,11 +1739,105 @@
       state.bridge.actionFinished.connect((jsonStr) => {
         setBusy(-1);
         const res = JSON.parse(jsonStr);
+        if (res.action === "launch" && res.detail?.blocked_by === "desktop_timezone") {
+          openDesktopTzGateModal(res.detail);
+        } else if (res.action === "set_windows_tz" && res.ok && state.pendingTzGate) {
+          const gate = state.pendingTzGate;
+          const accId = gate.account_id || state.currentAccountId;
+          state.bridge?.checkDesktopTimezone(accId, (chkStr) => {
+            const chk = JSON.parse(chkStr);
+            if (chk.ok) {
+              closeModal();
+              showToast(`本机时区已对齐为 ${chk.target_iana}，现在点击启动即可放行`, "ok");
+            } else {
+              openDesktopTzGateModal({ ...gate, ...chk });
+            }
+          });
+        } else if (res.action === "check_update" && res.detail) {
+          const el = $("updateStatusText");
+          const d = res.detail;
+          if (el) {
+            el.textContent = d.message || (res.ok ? "检查完成" : "检查失败");
+            el.style.color = !res.ok ? "var(--bad)" : d.has_update ? "var(--warn)" : "var(--ok)";
+          }
+        } else if (res.action === "do_update" && res.detail) {
+          const el = $("updateStatusText");
+          const d = res.detail;
+          if (el) {
+            el.textContent = d.message || (res.ok ? "更新完成" : "更新失败");
+            el.style.color = !res.ok ? "var(--bad)" : "var(--ok)";
+          }
+          if (res.ok && d.needs_restart) {
+            $("btnRestartAfterUpdate")?.classList.remove("hidden");
+          }
+        }
+        if (res.action === "test_exit" && res.detail) {
+          const d = res.detail;
+          const box = $("exitTestResult");
+          if (box && (!d.account_id || d.account_id === state.currentAccountId)) {
+            box.dataset.accountId = d.account_id || state.currentAccountId || "";
+            if (d.ok) {
+              const modeTxt = d.use_relay ? "双跳中转" : "单跳直连";
+              const purTxt =
+                d.score != null ? `纯净度 [${esc(d.grade || "-")}] ${esc(d.score)}/100 (${esc(d.ip_type || "未知")})` : "纯净度未知";
+              const claudeTxt = d.claude_ok ? `claude.ai 可达 (${esc(d.claude_ms ?? "-")}ms)` : "claude.ai 不可达";
+              const tzTxt = d.geo_timezone ? ` · 地理时区 ${esc(d.geo_timezone)}` : "";
+              const orgTxt = d.org ? ` · ${esc(d.org)}` : "";
+              box.className = "exit-test-result ok";
+              box.innerHTML = `
+                <div class="exit-test-head">
+                  <div class="exit-test-title mono">✓ 出口连通正常 (${modeTxt}) · ${esc(d.ip)} (${esc(d.country)}/${esc(d.colo)}, ${esc(d.latency_ms ?? "-")}ms)</div>
+                  <div class="quick-action-group">
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnOpenObsFromTest">浏览器测漏</button>
+                    <button type="button" class="btn btn-primary btn-sm" id="btnLockTestedExit">锁定此 IP 与时区</button>
+                  </div>
+                </div>
+                <div class="exit-test-sub">${purTxt} · ${claudeTxt}${tzTxt}${orgTxt}</div>
+              `;
+              $("btnOpenObsFromTest")?.addEventListener("click", () => callBridgeAction("open_egress_observatory"));
+              $("btnLockTestedExit")?.addEventListener("click", () => {
+                $("f_expected_ip").value = d.ip || "";
+                if (d.country && d.country !== "-") $("f_expected_country").value = d.country;
+                if (d.geo_timezone) $("f_timezone").value = d.geo_timezone;
+                if (d.suggested_language) {
+                  $("f_language").value = d.suggested_language;
+                  $("f_locale").value = d.suggested_locale || d.suggested_language.replace("-", "_") + ".UTF-8";
+                }
+                renderQuickConfigSummaries();
+                const payload = buildAccountSavePayload();
+                state.forceNextFormRefresh = true;
+                state.bridge?.saveAccount(JSON.stringify(payload), (svStr) => {
+                  const sv = JSON.parse(svStr);
+                  if (sv.ok) {
+                    state.accountFormDirty = false;
+                    showToast(
+                      `已锁定 ${d.ip}${d.geo_timezone ? " · " + d.geo_timezone : ""}${d.suggested_language ? " · " + d.suggested_language : ""}`,
+                      "ok"
+                    );
+                  } else {
+                    showToast(sv.error || "锁定保存失败", "bad");
+                  }
+                });
+              });
+            } else {
+              const friendly = d.hop_hint || humanizeErrorText(d.error || "连接失败");
+              box.className = "exit-test-result bad";
+              box.innerHTML = `
+                <div class="exit-test-head">
+                  <div class="exit-test-title">✕ 出口测试未通过</div>
+                  <button type="button" class="btn-link" id="btnShowRawLogFromTest">查看底层日志</button>
+                </div>
+                <div class="exit-test-sub">${esc(friendly)}</div>
+              `;
+              $("btnShowRawLogFromTest")?.addEventListener("click", openLogDrawer);
+            }
+          }
+        }
         if (res.toast) showToast(res.toast, res.ok ? "ok" : "bad");
       });
 
       state.bridge.getBootstrapState((jsonStr) => {
-        applyStatePayload(jsonStr);
+        applyStatePayload(jsonStr, true);
         appendLog("INFO", `客户端已就绪 · 配置：${state.data?.config_path || ""}`);
       });
     });

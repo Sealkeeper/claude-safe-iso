@@ -4,21 +4,16 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#)
 
-轻量、开源、可审计的 Windows 本地多账号隔离启动器（`v1.1.0`），为每个账号（`acc1` / `acc2` / `acc3`...）提供独立 **Mihomo 链式代理实例（多中转故障转移池 → 静态住宅出口）**、**Sandboxie-Plus WFP 内核级沙盒硬隔离**、**Chromium 原生 CDP 引擎级时区/语言覆写**、**多源交叉 IP 纯净度与扣分明细**、**主动 Kill Switch + 30s IP 漂移看门狗**、**住宅代理串一键解析与自动锁 IP/时区**，以及 **系统托盘常驻守护**。
+轻量、开源、可审计的 Windows 本地多账号隔离启动器（`v1.2.0`），为每个账号（`acc1` / `acc2` / `acc3`...）提供独立 **Mihomo 代理通道（可选中转加速或单跳直连静态出口）**、**Sandboxie-Plus WFP 内核级沙盒硬隔离**、**Chromium 原生 CDP 引擎级时区/语言覆写**、**Claude Desktop 启动前本机时区硬性门禁与一键切换**、**隔离窗一键测漏**、**主动 Kill Switch + 30s IP 漂移看门狗**，以及 **一键检查更新与无缝重启**。
 
-## 核心亮点（v1.1.0）
+## 核心亮点（v1.2.0）
 
-- **Sandboxie-Plus WFP 内核级硬隔离 (`sandboxie.py`)**：自动识别本机 Sandboxie-Plus，生成 `NetworkEnableWFP=y` 白名单（仅放行本账号 `127.0.0.1:<mihomo_port>` 与本地 CDP 回环端口，内核级阻断一切公网直连 TCP/UDP、WebRTC STUN/TURN 与 QUIC），未安装时在 `auto` 模式下平滑降级为进程级软隔离。
-- **Chromium 原生 CDP 时区/语言覆写 (`cdp_guard.py`)**：通过回环 CDP (`Emulation.setTimezoneOverride` / `Emulation.setLocaleOverride`) 原生覆写每个账号浏览器实例的时区与语言，**绝不发送 `Runtime.enable`**，不注入易触发风控的 JS 原型篡改扩展；也可随时在配置页一键关闭。
-- **多源交叉 IP 纯净度体检 (`verifier.py`)**：并发且严格经由账号代理请求 `api.ipapi.is`、`ipinfo.io`、`ip-api.com`（兜底 `ipwho.is`），输出 `A/B/C/D` 分级、双 ISP 住宅识别、国家共识与可点击展开的逐项扣分明细。
-- **主动 Kill Switch + 30s IP 看门狗 (`monitor.py`, `gui.py`)**：发现 `PUBLIC_TCP_DIRECT`、`PUBLIC_UDP_DIRECT` 或运行中出口 IP 漂移时，按策略执行 `stop_mihomo` / `kill_all` / `alert_only`。
-- **Clash Verge Rev 一键脱敏导入 & 多中转故障转移池 (`clash_import.py`, `mihomo.py`)**：一键从本机 Clash Verge Rev 节点池导入为主中转 / 备用池 (`fallback` / `url-test`) / 静态出口，完整保留 `plugin-opts` / TLS 字段并自动分离密码进 `config/secrets.env`。
-- **新 IP 10 秒零手填 & 极致桌面体验 (`gui.py`, `ui/`)**：
-  - 住宅代理串一键拆分（支持 `host:port:user:pass`、`user:pass@host:port`、`socks5://...`、`http(s)://...`）+ **「保存并自动锁定 IP/时区」**；
-  - 自动探测本机活跃系统代理端口作为第一跳转发快捷预设；
-  - 关闭窗口最小化到 Windows 系统托盘持续守护；
-  - 多账号专属色标（同步渲染到 Sandboxie WFP 窗口边框 `BorderColor`）；
-  - Profile **一键洗白换机**（自动压缩归档至 `runtime/archives/*.zip`，支持随时一键回滚）。
+- **极简 3 步配置 & 可选中转单跳 (`clash_import.py`, `mihomo.py`, `ui/`)**：支持从 Clash Verge Rev 脱敏导入任意主流协议节点（保留原节点名称全局展示），第一跳中转支持一键开关切换「双跳中转 / 单跳直连」，第 3 步内置「测试出口」与逐跳故障中文诊断。
+- **Claude Desktop 本机时区硬门禁 (`utils.py`, `gui.py`)**：因 Windows 桌面客户端直读系统时区，未与出口时区对齐前强制拦截启动，支持弹窗「一键切换系统时区 (UAC)」及用后「恢复北京」，绝不裸奔跨区。
+- **Sandboxie-Plus WFP 内核级硬隔离 (`sandboxie.py`, `launchers.py`)**：常亮 4px 账号专属色安全边框（`BorderColor=<hex>,on,4`），WFP 仅放行本账号 `127.0.0.1:<mihomo_port>` 与本地 CDP 回环端口；WFP + `socks5://` 激活时自动省略 Chrome `--host-resolver-rules` 警告条，呈现干净原生窗口。
+- **Chromium 原生 CDP 时区/语言覆写 (`cdp_guard.py`)**：通过回环 CDP (`Emulation.setTimezoneOverride` / `Emulation.setLocaleOverride`) 原生覆写每个账号浏览器实例的时区与语言，**绝不发送 `Runtime.enable`**；自动锁定出口 IP 时同步按地区对齐语言与 Locale。
+- **一键隔离窗测漏 & 隐私防漏守护 (`verifier.py`, `monitor.py`)**：网页独立窗内置 `Chrome / Edge` 内核切换与「检测 IP 与防漏」（在当前隔离窗直开出口检测站），后台 3s 防漏审计 + 30s IP 漂移看门狗 + 主动 Kill Switch，且自动避让外部端口冲突。
+- **极速零卡顿启动 & 一键安全更新 (`gui.py`, `updater.py`)**：单实例命名管道秒级唤醒托盘窗口 + 内存级无痕 WebEngine + 异步探测（冷启 ~1.2s、首帧 ~2ms）；内置 Git / ZIP 双模式一键更新与无缝重启，100% 保留本地 `config/` 与 `runtime/`。
 
 ## 快速命令示例（v1.0 新增）
 
@@ -37,6 +32,10 @@ python claude-iso.py monitor --interval 3 --verify-ip-every 30 --kill-switch
 # 4. 一键洗白换机（自动 zip 归档后重建）与历史恢复
 python claude-iso.py reset-profile acc1 --yes
 python claude-iso.py reset-profile acc1 --list-archives
+
+# 5. 检查并一键安全更新（保留本地配置与密钥）
+python claude-iso.py update --check
+python claude-iso.py update
 ```
 
 ## 核心架构
