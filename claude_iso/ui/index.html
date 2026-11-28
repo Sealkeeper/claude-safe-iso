@@ -1,0 +1,723 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Claude Safe — 多账号安全隔离客户端</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧极简导航栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 64 64" fill="none">
+            <rect x="4" y="4" width="56" height="56" rx="16" fill="#23211E" stroke="#D97757" stroke-width="3.5"/>
+            <line x1="18" y1="35" x2="32" y2="21" stroke="#60A5FA" stroke-width="3.5" stroke-linecap="round"/>
+            <line x1="32" y1="21" x2="46" y2="39" stroke="#34D399" stroke-width="3.5" stroke-linecap="round"/>
+            <circle cx="18" cy="35" r="6" fill="#D97757"/>
+            <circle cx="32" cy="21" r="6" fill="#60A5FA"/>
+            <circle cx="46" cy="39" r="6" fill="#34D399"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">Claude Safe <span class="ver-pill" id="appVersion">v0.3</span></div>
+          <div class="brand-sub" id="sidebarEnvSummary">正在检测本机环境…</div>
+        </div>
+      </div>
+
+      <div class="nav-section">
+        <div class="section-label">
+          <span>隔离账号</span>
+          <span class="count-pill" id="accountCount">0</span>
+        </div>
+        <div class="profile-list" id="profileList"></div>
+        <button class="btn-ghost-full" id="btnAddAccount">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+          <span>新建隔离账号</span>
+        </button>
+      </div>
+
+      <div class="nav-section nav-grow">
+        <div class="section-label"><span>工作台</span></div>
+        <nav class="nav-menu">
+          <button class="nav-item active" data-view="launchpad">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+            <span>启动台</span>
+          </button>
+          <button class="nav-item" data-view="monitor">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span>安全监控</span>
+            <span class="nav-badge hidden" id="navLeakBadge">0</span>
+          </button>
+          <button class="nav-item" data-view="account">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>账号与代理</span>
+          </button>
+          <button class="nav-item" data-view="settings">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+            <span>全局设置</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="btn-stop-all" id="btnStopAll">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+          <span>停止全部隔离环境</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <div class="main-column">
+      <main class="main-scroll">
+        <!-- 视图 1：启动台 -->
+        <section class="view active" id="view-launchpad">
+          <!-- 英雄状态卡片 -->
+          <div class="hero-card">
+            <div class="hero-top">
+              <div class="hero-identity">
+                <div class="hero-title-row">
+                  <span class="accent-dot" id="heroAccentDot"></span>
+                  <h1 id="heroTitle">-</h1>
+                  <span class="pill pill-muted" id="heroStatusPill">未启动</span>
+                  <span class="pill pill-soft mono" id="heroLocalePill">-</span>
+                  <span class="pill pill-soft" id="heroSandboxPill">隔离待命</span>
+                  <span class="pill pill-soft" id="heroCdpPill">CDP 时区</span>
+                  <span class="pill pill-soft" id="heroKillPill">Kill Switch</span>
+                </div>
+                <div class="chain-flow" id="heroChainFlow"></div>
+              </div>
+              <div class="hero-actions" id="heroActions">
+                <button class="btn btn-primary" id="btnHeroPrimary">开启通道并体检</button>
+                <button class="btn btn-subtle" id="btnHeroRestart" title="重启独立 Mihomo">重启</button>
+                <button class="btn btn-danger-soft hidden" id="btnHeroStop" title="停止此账号 Mihomo">停止通道</button>
+              </div>
+            </div>
+
+            <div class="hero-metrics">
+              <div class="metric-tile">
+                <div class="metric-label">出口 IP 锁死</div>
+                <div class="metric-value mono" id="metricExitIp">-</div>
+                <div class="metric-sub" id="metricExitSub">-</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label metric-label-row">
+                  <span>IP 纯净度 & 类型</span>
+                  <button type="button" class="btn-link btn-xs hidden" id="btnPurityDetail">扣分明细</button>
+                </div>
+                <div class="metric-value" id="metricPurity">-</div>
+                <div class="purity-bar"><span id="metricPurityBar" style="width:0%"></span></div>
+                <div class="metric-sub" id="metricPuritySub">点击体检获取多源住宅评分</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">Claude 连通性</div>
+                <div class="metric-value" id="metricClaude">-</div>
+                <div class="metric-sub" id="metricClaudeSub">claude.ai · api.anthropic.com</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">实时防漏审计</div>
+                <div class="metric-value" id="metricLeak">CLEAN</div>
+                <div class="metric-sub" id="metricLeakSub">代理 TCP:0 · TUN:0</div>
+              </div>
+            </div>
+
+            <div class="setup-guide hidden" id="setupGuideBar">
+              <div class="setup-guide-left">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                <span id="setupGuideText"></span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btnGoSetup">立即去填写配置 →</button>
+            </div>
+
+            <div class="tz-notice hidden" id="tzNoticeBar">
+              <div class="tz-notice-left">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                <span id="tzNoticeText"></span>
+              </div>
+              <button type="button" class="btn btn-subtle btn-sm hidden" id="btnAlignTz">一键对齐时区</button>
+            </div>
+          </div>
+
+          <!-- 四张核心应用启动大卡片 -->
+          <div class="cards-header">
+            <h2>隔离应用启动台</h2>
+            <span class="cards-hint">每次启动前自动拉起独立 Mihomo 并强制验证出口 IP，漂移即拒绝放行</span>
+          </div>
+
+          <div class="launch-grid">
+            <!-- 卡片 1：网页端独立应用窗 -->
+            <div class="launch-card launch-card-featured">
+              <div class="card-head">
+                <div class="card-icon icon-coral">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="18" rx="3"/><line x1="2" y1="8" x2="22" y2="8"/><circle cx="6" cy="5.5" r="0.8" fill="currentColor"/><circle cx="9.5" cy="5.5" r="0.8" fill="currentColor"/></svg>
+                </div>
+                <div class="card-title-wrap">
+                  <div class="card-title">Claude 网页独立窗 <span class="tag-recommend">推荐</span></div>
+                  <div class="card-sub">无地址栏原生窗口 · 独立 Cookie 与存储 · 禁 WebRTC UDP & QUIC</div>
+                </div>
+                <span class="live-chip hidden" id="chipBrowser">运行中</span>
+              </div>
+              <div class="card-footer">
+                <button class="btn btn-primary" data-launch="webapp">启动独立窗</button>
+                <div class="card-links">
+                  <button class="btn-link" data-launch="chrome">完整 Chrome</button>
+                  <span class="dot-sep">·</span>
+                  <button class="btn-link" data-launch="edge">完整 Edge</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 卡片 2：Claude Desktop -->
+            <div class="launch-card">
+              <div class="card-head">
+                <div class="card-icon icon-blue">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                </div>
+                <div class="card-title-wrap">
+                  <div class="card-title">Claude Desktop 客户端</div>
+                  <div class="card-sub" id="desktopCardSub">Windows 原生客户端 · 独立 UserData / Cache / AppData</div>
+                </div>
+                <span class="live-chip hidden" id="chipDesktop">运行中</span>
+              </div>
+              <div class="card-footer">
+                <button class="btn btn-secondary" data-launch="desktop">启动桌面客户端</button>
+                <span class="card-meta mono" id="desktopBinMeta">自动探测中</span>
+              </div>
+            </div>
+
+            <!-- 卡片 3：快捷工作流 & 运维（横跨整行） -->
+            <div class="launch-card launch-card-wide">
+              <div class="card-head">
+                <div class="card-icon icon-slate">
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                </div>
+                <div class="card-title-wrap">
+                  <div class="card-title">快捷工作流 & 诊断</div>
+                  <div class="card-sub">一键同时拉起网页窗与桌面客户端，或查看隔离参数、WFP 沙盒策略、Mihomo 链路与一键洗白换机</div>
+                </div>
+              </div>
+              <div class="card-footer">
+                <button class="btn btn-subtle" data-launch="all">网页窗 + Desktop</button>
+                <div class="card-links">
+                  <button class="btn-link" id="btnPreviewDryRun">命令</button>
+                  <span class="dot-sep">·</span>
+                  <button class="btn-link" id="btnPreviewYaml">YAML</button>
+                  <span class="dot-sep">·</span>
+                  <button class="btn-link" id="btnPreviewSandboxie">WFP 沙盒</button>
+                  <span class="dot-sep">·</span>
+                  <button class="btn-link warn-link" id="btnResetProfile">洗白换机</button>
+                  <span class="dot-sep">·</span>
+                  <button class="btn-link danger-link" id="btnStopAccount">停止</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 2：安全监控 -->
+        <section class="view" id="view-monitor">
+          <div class="view-header">
+            <div>
+              <h1>安全监控与防漏审计</h1>
+              <p class="view-desc">基于 Windows netstat 进程树归属、TUN Fake-IP 识别与 Mihomo Controller 实时链路</p>
+            </div>
+            <div class="view-actions">
+              <span class="pill pill-soft mono" id="monitorKillPolicyPill">熔断: stop_mihomo</span>
+              <label class="toggle-pill">
+                <input type="checkbox" id="chkAutoAudit" checked>
+                <span>3s 防漏巡检</span>
+              </label>
+              <label class="toggle-pill">
+                <input type="checkbox" id="chkIpWatchdog" checked>
+                <span>30s IP 看门狗</span>
+              </label>
+              <button class="btn btn-subtle" id="btnAuditWithIp">复核运行中出口 IP</button>
+              <button class="btn btn-primary" id="btnAuditNow">立即巡检</button>
+            </div>
+          </div>
+
+          <div class="health-banner ok" id="monitorHealthBanner">
+            <div class="health-left">
+              <span class="health-dot"></span>
+              <span id="monitorHealthText">所有受管账号当前未发现公网直连 TCP / UDP 泄露或全局 TUN 串流</span>
+            </div>
+            <span class="mono muted-sm" id="monitorLastTime">尚未巡检</span>
+          </div>
+
+          <div class="panel-card kill-alert-panel hidden" id="killEventsPanel">
+            <div class="panel-head">
+              <h3>主动 Kill Switch 熔断记录</h3>
+              <span class="count-pill" id="killEventsCount">0</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table compact">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>账号</th>
+                    <th>触发原因</th>
+                    <th>执行动作</th>
+                    <th>详情</th>
+                  </tr>
+                </thead>
+                <tbody id="killEventsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3>全账号隔离状态总览</h3>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>账号</th>
+                    <th>Mihomo / 命中策略</th>
+                    <th>锁死出口 IP</th>
+                    <th>CF Trace & 纯净度</th>
+                    <th>运行环境</th>
+                    <th>TUN Fake-IP</th>
+                    <th>Netstat 结论</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="split-2col">
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>异常连接告警（TCP / UDP / TUN）</h3>
+                <span class="count-pill" id="leaksCount">0</span>
+              </div>
+              <div id="leaksEmpty" class="empty-safe">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#34D399" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+                <div>零公网直连、零 UDP 泄露、零 TUN 串流</div>
+              </div>
+              <div class="table-wrap hidden" id="leaksTableWrap">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>级别</th>
+                      <th>账号</th>
+                      <th>进程</th>
+                      <th>连接</th>
+                      <th>说明</th>
+                    </tr>
+                  </thead>
+                  <tbody id="leaksTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>Mihomo 实时请求链路</h3>
+                <span class="count-pill" id="chainsCount">0</span>
+              </div>
+              <div id="chainsEmpty" class="empty-muted">
+                <div>当前暂无活跃代理连接（启动 Mihomo 并访问 Claude 后自动显示）</div>
+              </div>
+              <div class="table-wrap hidden" id="chainsTableWrap">
+                <table class="data-table compact">
+                  <thead>
+                    <tr>
+                      <th>账号</th>
+                      <th>目标域名</th>
+                      <th>命中链路</th>
+                      <th>流量</th>
+                    </tr>
+                  </thead>
+                  <tbody id="chainsTableBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 3：账号与代理配置 -->
+        <section class="view" id="view-account">
+          <div class="view-header">
+            <div>
+              <h1 id="cfgViewTitle">账号与代理配置</h1>
+              <p class="view-desc">结构参数写入 config/accounts.yaml，所有真实节点地址与密码自动分离写入 config/secrets.env</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn btn-subtle" id="btnCfgApplySandboxie">应用 Sandboxie WFP</button>
+              <button class="btn btn-subtle" id="btnCfgPreviewYaml">预览 Mihomo YAML</button>
+              <button class="btn btn-danger-soft" id="btnCfgDelete">删除账号</button>
+              <button class="btn btn-secondary" id="btnCfgSave">仅保存</button>
+              <button class="btn btn-primary" id="btnCfgSaveAndLock" title="保存并试连一次，自动锁定真实出口 IP、国家与地理时区">保存并自动锁定 IP/时区</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head"><h3>1. 账号身份、端口与防封闸门</h3></div>
+            <div class="form-grid-3">
+              <label class="field">
+                <span>账号 ID</span>
+                <input type="text" id="f_acc_id" readonly>
+              </label>
+              <label class="field">
+                <span>显示备注</span>
+                <input type="text" id="f_display_name" placeholder="如 US-West 新号">
+              </label>
+              <label class="field">
+                <span>预期国家码（可选）</span>
+                <input type="text" id="f_expected_country" placeholder="如 US / GB / JP">
+              </label>
+              <label class="field">
+                <span>锁死预期出口 IP</span>
+                <input type="text" id="f_expected_ip" class="mono" placeholder="如 203.0.113.11">
+              </label>
+              <label class="field">
+                <span>独立 Mihomo 端口</span>
+                <input type="number" id="f_mihomo_port" min="1024" max="65535" class="mono">
+              </label>
+              <label class="field">
+                <span>独立控制端口</span>
+                <input type="number" id="f_controller_port" min="1024" max="65535" class="mono">
+              </label>
+              <label class="field">
+                <span>CDP 调试端口（仅回环）</span>
+                <input type="number" id="f_cdp_port" min="1024" max="65535" class="mono">
+              </label>
+              <label class="field">
+                <span>沙盒隔离模式</span>
+                <select id="f_sandbox_mode">
+                  <option value="auto">auto（检测到 Sandboxie 自动 WFP 硬隔离）</option>
+                  <option value="sandboxie">sandboxie（强制 WFP 硬隔离）</option>
+                  <option value="process">process（仅进程级软隔离）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>绑定时区 (IANA)</span>
+                <input type="text" id="f_timezone" list="tzOptions" placeholder="America/Los_Angeles">
+                <datalist id="tzOptions">
+                  <option value="America/Los_Angeles"></option>
+                  <option value="America/New_York"></option>
+                  <option value="America/Chicago"></option>
+                  <option value="Europe/London"></option>
+                  <option value="Asia/Tokyo"></option>
+                  <option value="Asia/Singapore"></option>
+                  <option value="UTC"></option>
+                </datalist>
+              </label>
+              <label class="field">
+                <span>浏览器语言</span>
+                <select id="f_language">
+                  <option value="en-US">en-US（美式英语）</option>
+                  <option value="en-GB">en-GB（英式英语）</option>
+                  <option value="ja-JP">ja-JP（日语）</option>
+                  <option value="de-DE">de-DE（德语）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>系统 Locale</span>
+                <input type="text" id="f_locale" class="mono" placeholder="en_US.UTF-8">
+              </label>
+              <div class="field">
+                <span>账号色标（同步 Sandboxie 窗口边框色）</span>
+                <div class="swatch-row" id="accentSwatchRow"></div>
+              </div>
+            </div>
+            <div class="switch-row">
+              <label class="switch-item"><input type="checkbox" id="f_enabled"><span>启用此账号</span></label>
+              <label class="switch-item"><input type="checkbox" id="f_strict_ip"><span>出口 IP 漂移时拒绝启动</span></label>
+              <label class="switch-item"><input type="checkbox" id="f_block_dc"><span>检测到机房 IP 时拒绝启动</span></label>
+              <label class="switch-item"><input type="checkbox" id="f_kill_switch"><span>启用主动 Kill Switch 熔断</span></label>
+              <label class="switch-item"><input type="checkbox" id="f_cdp_tz"><span>Chrome/Edge 启用 CDP 引擎级时区覆写</span></label>
+              <label class="switch-item"><input type="checkbox" id="f_ipv6"><span>开启 IPv6</span></label>
+            </div>
+          </div>
+
+          <div class="split-2col">
+            <!-- 第一跳 -->
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>2. 第一跳：中转入口 <span class="secret-tag">密钥分离</span></h3>
+                <div class="head-actions-row">
+                  <button type="button" class="btn btn-subtle btn-sm" id="btnOpenClashImport">Clash Verge 导入</button>
+                  <div class="seg-control" id="relayModeSeg">
+                    <button type="button" class="seg-btn" data-rmode="local">复用本机代理</button>
+                    <button type="button" class="seg-btn active" data-rmode="remote">独立中转节点</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="preset-bar hidden" id="localRelayPresets">
+                <button type="button" class="btn btn-primary btn-sm hidden" id="btnPresetDetectedProxy">填入本机活跃代理</button>
+                <button type="button" class="btn btn-subtle btn-sm" id="btnPresetVerge">Clash Verge (127.0.0.1:7897)</button>
+                <button type="button" class="btn btn-subtle btn-sm" id="btnPreset7890">常用端口 (127.0.0.1:7890)</button>
+              </div>
+
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>协议</span>
+                  <select id="f_relay_type">
+                    <option value="http">http</option>
+                    <option value="socks5">socks5</option>
+                    <option value="ss">ss (Shadowsocks)</option>
+                    <option value="trojan">trojan</option>
+                    <option value="vless">vless</option>
+                    <option value="vmess">vmess</option>
+                    <option value="hysteria2">hysteria2</option>
+                    <option value="tuic">tuic</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>端口</span>
+                  <input type="number" id="f_relay_port" min="1" max="65535" class="mono">
+                </label>
+                <label class="field span-2">
+                  <span>中转服务器地址（存 secrets.env）</span>
+                  <input type="text" id="f_relay_server" class="mono" placeholder="127.0.0.1 或中转域名">
+                </label>
+                <label class="field relay-opt relay-ss">
+                  <span>加密方式 (cipher)</span>
+                  <input type="text" id="f_relay_cipher" class="mono" placeholder="aes-256-gcm">
+                </label>
+                <label class="field relay-opt relay-v">
+                  <span>传输层 (network)</span>
+                  <input type="text" id="f_relay_network" class="mono" placeholder="ws / grpc / tcp">
+                </label>
+                <label class="field span-2 relay-opt relay-user">
+                  <span>中转用户名（可选，存 secrets.env）</span>
+                  <input type="text" id="f_relay_username" class="mono" placeholder="HTTP/SOCKS5 无用户名可留空">
+                </label>
+                <label class="field span-2 relay-opt relay-pass">
+                  <span>中转密码（存 secrets.env）</span>
+                  <div class="pw-wrap">
+                    <input type="password" id="f_relay_password" class="mono" placeholder="无鉴权可留空">
+                    <button type="button" class="pw-eye" data-target="f_relay_password">显示</button>
+                  </div>
+                </label>
+                <label class="field span-2 relay-opt relay-v">
+                  <span>UUID（存 secrets.env）</span>
+                  <div class="pw-wrap">
+                    <input type="password" id="f_relay_uuid" class="mono" placeholder="00000000-0000-0000-0000-000000000000">
+                    <button type="button" class="pw-eye" data-target="f_relay_uuid">显示</button>
+                  </div>
+                </label>
+                <label class="field span-2 relay-opt relay-sni">
+                  <span>TLS SNI（可选，存 secrets.env）</span>
+                  <input type="text" id="f_relay_sni" class="mono" placeholder="relay.example.com">
+                </label>
+              </div>
+              <div class="switch-row">
+                <label class="switch-item"><input type="checkbox" id="f_relay_udp"><span>UDP 转发</span></label>
+                <label class="switch-item relay-opt relay-v"><input type="checkbox" id="f_relay_tls"><span>启用 TLS</span></label>
+              </div>
+              <div class="fallback-box">
+                <div class="fallback-head">
+                  <span class="fallback-title">备用中转故障转移池</span>
+                  <select id="f_relay_strategy" class="fallback-select">
+                    <option value="fallback">主备顺序切换 (fallback)</option>
+                    <option value="url-test">延迟最低择优 (url-test)</option>
+                  </select>
+                </div>
+                <div class="fallback-list" id="relayFallbacksList">
+                  <div class="muted-sm">暂无备用中转（可通过上方「Clash Verge 导入」追加为备用节点）</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 第二跳 -->
+            <div class="panel-card">
+              <div class="panel-head">
+                <h3>3. 第二跳：静态住宅出口 <span class="secret-tag">dialer-proxy</span></h3>
+              </div>
+              <div class="quick-parse-bar">
+                <input type="text" id="f_exit_quick_parse" class="mono" placeholder="一键粘贴代理串自动拆分，如 host:port:user:pass 或 socks5://user:pass@host:port">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnParseExitProxy">智能填入</button>
+              </div>
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>出口协议</span>
+                  <select id="f_exit_type">
+                    <option value="socks5">socks5</option>
+                    <option value="http">http</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>出口端口</span>
+                  <input type="number" id="f_exit_port" min="1" max="65535" class="mono">
+                </label>
+                <label class="field span-2">
+                  <span>静态住宅主机 / IP（存 secrets.env）</span>
+                  <input type="text" id="f_exit_server" class="mono" placeholder="如 198.51.100.11">
+                </label>
+                <label class="field span-2">
+                  <span>代理用户名（存 secrets.env）</span>
+                  <input type="text" id="f_exit_user" class="mono" placeholder="住宅代理账号">
+                </label>
+                <label class="field span-2">
+                  <span>代理密码（存 secrets.env）</span>
+                  <div class="pw-wrap">
+                    <input type="password" id="f_exit_pass" class="mono" placeholder="住宅代理密码">
+                    <button type="button" class="pw-eye" data-target="f_exit_pass">显示</button>
+                  </div>
+                </label>
+              </div>
+              <div class="switch-row">
+                <label class="switch-item"><input type="checkbox" id="f_exit_udp"><span>SOCKS5 UDP</span></label>
+                <label class="switch-item"><input type="checkbox" id="f_exit_tls"><span>出口启用 TLS</span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head"><h3>4. 浏览器与 Claude Desktop 设置</h3></div>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>默认浏览器内核</span>
+                <select id="f_browser_default">
+                  <option value="chrome">Google Chrome</option>
+                  <option value="edge">Microsoft Edge</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>初始打开 URL</span>
+                <input type="text" id="f_start_url" class="mono" placeholder="https://claude.ai">
+              </label>
+            </div>
+            <div class="switch-row">
+              <label class="switch-item"><input type="checkbox" id="f_isolate_appdata"><span>Claude Desktop 同时隔离 APPDATA 环境变量</span></label>
+            </div>
+          </div>
+        </section>
+
+        <!-- 视图 4：全局设置 -->
+        <section class="view" id="view-settings">
+          <div class="view-header">
+            <div>
+              <h1>全局路径与防封策略</h1>
+              <p class="view-desc">配置 Mihomo 与本机各端可执行文件路径，所有改动即时生效</p>
+            </div>
+            <div class="view-actions">
+              <button class="btn btn-subtle" id="btnOpenConfigDir">打开配置文件夹</button>
+              <button class="btn btn-primary" id="btnSaveGlobal">保存全局设置</button>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head"><h3>本机可执行文件路径（填 auto 自动探测）</h3></div>
+            <div class="form-grid-2">
+              <label class="field span-2">
+                <span>Mihomo 核心路径 <em class="detect-hint" id="hintMihomo"></em></span>
+                <div class="path-wrap">
+                  <input type="text" id="g_mihomo_bin" class="mono">
+                  <button type="button" class="btn btn-subtle btn-sm" data-pick-file="g_mihomo_bin">选择 mihomo.exe</button>
+                </div>
+              </label>
+              <label class="field span-2">
+                <span>Claude Desktop 路径 <em class="detect-hint" id="hintDesktop"></em></span>
+                <div class="path-wrap">
+                  <input type="text" id="g_desktop_bin" class="mono">
+                  <button type="button" class="btn btn-subtle btn-sm" data-pick-file="g_desktop_bin">选择客户端</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>Chrome 路径 <em class="detect-hint" id="hintChrome"></em></span>
+                <div class="path-wrap">
+                  <input type="text" id="g_chrome_bin" class="mono">
+                  <button type="button" class="btn btn-subtle btn-sm" data-pick-file="g_chrome_bin">浏览…</button>
+                </div>
+              </label>
+              <label class="field">
+                <span>Edge 路径 <em class="detect-hint" id="hintEdge"></em></span>
+                <div class="path-wrap">
+                  <input type="text" id="g_edge_bin" class="mono">
+                  <button type="button" class="btn btn-subtle btn-sm" data-pick-file="g_edge_bin">浏览…</button>
+                </div>
+              </label>
+              <label class="field span-2">
+                <span>Sandboxie-Plus (`Start.exe`) WFP 沙盒路径 <em class="detect-hint" id="hintSandboxie"></em></span>
+                <div class="path-wrap">
+                  <input type="text" id="g_sandboxie_bin" class="mono">
+                  <button type="button" class="btn btn-subtle btn-sm" data-pick-file="g_sandboxie_bin">选择 Start.exe</button>
+                  <button type="button" class="btn btn-primary btn-sm hidden" id="btnInstallSandboxie">打开安装包 (UAC)</button>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-head"><h3>默认代理协议、Kill Switch 与防漏安全开关</h3></div>
+            <div class="form-grid-3">
+              <label class="field">
+                <span>浏览器代理协议</span>
+                <select id="g_proxy_scheme">
+                  <option value="socks5">socks5（推荐，配合 host-resolver-rules 防本地 DNS 泄露）</option>
+                  <option value="http">http（HTTP CONNECT 代理）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>主动 Kill Switch 触发动作</span>
+                <select id="g_kill_action">
+                  <option value="stop_mihomo">stop_mihomo（立即切断 Mihomo 代理出口）</option>
+                  <option value="kill_all">kill_all（强杀应用进程树 + 沙盒 + 停 Mihomo）</option>
+                  <option value="alert_only">alert_only（仅弹窗与日志告警）</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>IP 漂移看门狗巡检周期（秒，最小 10）</span>
+                <input type="number" id="g_watchdog_interval" min="10" max="600" class="mono">
+              </label>
+            </div>
+            <div class="switch-row">
+              <label class="switch-item"><input type="checkbox" id="g_strict_ip"><span>全局默认锁死预期出口 IP</span></label>
+              <label class="switch-item"><input type="checkbox" id="g_enable_purity"><span>体检时查询住宅/机房纯净度与地理时区</span></label>
+              <label class="switch-item"><input type="checkbox" id="g_multi_purity"><span>启用多源交叉 IP 纯净度评估（ipapi.is + ipinfo + ip-api）</span></label>
+              <label class="switch-item"><input type="checkbox" id="g_kill_enabled"><span>默认启用主动 Kill Switch 防漏保护</span></label>
+              <label class="switch-item"><input type="checkbox" id="g_block_dc"><span>全局默认拦截机房 IP</span></label>
+              <label class="switch-item"><input type="checkbox" id="g_minimize_tray"><span>关闭窗口时最小化到系统托盘（保持后台 CDP 与防漏守护）</span></label>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- 底部可折叠活动日志条 -->
+      <footer class="log-dock" id="logDock">
+        <div class="log-bar" id="logBarToggle">
+          <div class="log-bar-left">
+            <span class="busy-spinner hidden" id="busySpinner"></span>
+            <span class="log-latest" id="logLatestText">就绪</span>
+          </div>
+          <div class="log-bar-right">
+            <button type="button" class="btn-link" id="btnClearLog">清空</button>
+            <span class="log-caret" id="logCaret">日志 ▴</span>
+          </div>
+        </div>
+        <div class="log-drawer" id="logDrawer">
+          <div class="log-lines" id="logLines"></div>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <!-- 通用弹窗：新建账号 / 代码预览 -->
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modalTitle">预览</h3>
+        <button type="button" class="modal-close" id="modalClose">✕</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <!-- Toast 轻提示容器 -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

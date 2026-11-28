@@ -1,0 +1,398 @@
+"""Chromium 原生 CDP 引擎级时区/语言覆写守护（纯标准库 RFC 6455，严禁发送 Runtime.enable）。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def normalize_cdp_locale(language_or_locale: str) -> str:
+    """将语言或系统 Locale 规范化为 BCP-47 浏览器区域标签（例如 en_US.UTF-8 -> en-US）。"""
+    raw = str(language_or_locale or "en-US").strip()
+    if "." in raw:
+        raw = raw.split(".", 1)[0]
+    raw = raw.replace("_", "-")
+    return raw or "en-US"
+
+
+def build_emulation_commands(
+    timezone: str,
+    locale: str,
+    session_id: str | None = None,
+    base_id: int = 1,
+) -> list[dict[str, Any]]:
+    """构造 CDP Emulation 时区与语言覆写指令（严禁使用 Runtime.enable 避免反爬特征）。"""
+    clean_locale = normalize_cdp_locale(locale)
+    cmds: list[dict[str, Any]] = [
+        {
+            "id": base_id,
+            "method": "Emulation.setTimezoneOverride",
+            "params": {"timezoneId": timezone.strip() or "America/Los_Angeles"},
+        },
+        {
+            "id": base_id + 1,
+            "method": "Emulation.setLocaleOverride",
+            "params": {"locale": clean_locale},
+        },
+    ]
+    if session_id:
+        for item in cmds:
+            item["sessionId"] = session_id
+    return cmds
+
+
+def _build_ws_client_frame(payload_text: str, opcode: int = 0x1) -> bytes:
+    """按 RFC 6455 构造带随机 4 字节 Mask 的客户端 WebSocket 帧。"""
+    payload = payload_text.encode("utf-8")
+    length = len(payload)
+    mask_key = os.urandom(4)
+
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", length))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", length))
+    header.extend(mask_key)
+
+    masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + masked
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
+    chunks = bytearray()
+    while len(chunks) < n:
+        try:
+            data = sock.recv(n - len(chunks))
+        except OSError:
+            return None
+        if not data:
+            return None
+        chunks.extend(data)
+    return bytes(chunks)
+
+
+def _read_ws_frame(sock: socket.socket) -> tuple[int, bytes] | None:
+    """读取并解码单个 WebSocket 帧，返回 (opcode, payload)。"""
+    first2 = _recv_exact(sock, 2)
+    if not first2:
+        return None
+    b1, b2 = first2[0], first2[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+
+    if length == 126:
+        ext = _recv_exact(sock, 2)
+        if not ext:
+            return None
+        length = struct.unpack("!H", ext)[0]
+    elif length == 127:
+        ext = _recv_exact(sock, 8)
+        if not ext:
+            return None
+        length = struct.unpack("!Q", ext)[0]
+
+    mask_key = _recv_exact(sock, 4) if masked else b""
+    if masked and len(mask_key) != 4:
+        return None
+
+    payload = _recv_exact(sock, length) if length > 0 else b""
+    if payload is None:
+        return None
+
+    if masked and length > 0:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+def _fetch_cdp_json(port: int, path: str, timeout: float = 1.5) -> Any:
+    """强制直连 127.0.0.1 调试端口（绝不走系统或环境代理）。"""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}",
+        headers={"Accept": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        return None
+
+
+def _ws_handshake(ws_url: str, timeout: float = 3.0) -> socket.socket:
+    parsed = urllib.parse.urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = int(parsed.port or 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    sock = socket.create_connection((host, port), timeout=timeout)
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req_lines = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {host}:{port}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {key}",
+        "Sec-WebSocket-Version: 13",
+        "",
+        "",
+    ]
+    sock.sendall("\r\n".join(req_lines).encode("ascii"))
+
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            sock.close()
+            raise OSError("CDP WebSocket 握手响应为空")
+        buf.extend(chunk)
+        if len(buf) > 32768:
+            sock.close()
+            raise OSError("CDP WebSocket 握手响应过长")
+
+    header_raw = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+    status_line = header_raw.splitlines()[0] if header_raw else ""
+    if "101" not in status_line:
+        sock.close()
+        raise OSError(f"CDP WebSocket 握手失败: {status_line}")
+
+    expected_accept = base64.b64encode(
+        hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    if expected_accept not in header_raw:
+        sock.close()
+        raise OSError("CDP WebSocket Sec-WebSocket-Accept 校验不通过")
+    return sock
+
+
+class CdpTimezoneGuard:
+    """保持 browser-level CDP 长连接，持续向新建页面/标签注入原生时区与语言。"""
+
+    def __init__(self, account_id: str, cdp_port: int, timezone: str, locale: str) -> None:
+        self.account_id = account_id
+        self.cdp_port = int(cdp_port)
+        self.timezone = timezone.strip() or "America/Los_Angeles"
+        self.locale = normalize_cdp_locale(locale)
+
+        self._stop_evt = threading.Event()
+        self._lock = threading.Lock()
+        self._cmd_id = 1
+        self._sock: socket.socket | None = None
+        self.connected = False
+        self.applied_sessions: set[str] = set()
+        self.last_error: str | None = None
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name=f"cdp-tz-{account_id}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        with self._lock:
+            sock = self._sock
+            self._sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if self._thread.is_alive() and threading.current_thread() is not self._thread:
+            self._thread.join(timeout=1.5)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "active": not self._stop_evt.is_set() and self._thread.is_alive(),
+            "connected": self.connected,
+            "cdp_port": self.cdp_port,
+            "timezone": self.timezone,
+            "locale": self.locale,
+            "applied_count": len(self.applied_sessions),
+            "last_error": self.last_error,
+        }
+
+    def _next_id(self) -> int:
+        with self._lock:
+            cur = self._cmd_id
+            self._cmd_id += 1
+            return cur
+
+    def _send_cmd(self, sock: socket.socket, method: str, params: dict[str, Any], session_id: str | None = None) -> int:
+        cid = self._next_id()
+        msg: dict[str, Any] = {"id": cid, "method": method, "params": params}
+        if session_id:
+            msg["sessionId"] = session_id
+        sock.sendall(_build_ws_client_frame(json.dumps(msg)))
+        return cid
+
+    def _apply_to_session(self, sock: socket.socket, session_id: str | None) -> None:
+        key = session_id or "__browser__"
+        if session_id and session_id in self.applied_sessions:
+            return
+        for cmd in build_emulation_commands(
+            self.timezone,
+            self.locale,
+            session_id=session_id,
+            base_id=self._next_id(),
+        ):
+            with self._lock:
+                if cmd["id"] >= self._cmd_id:
+                    self._cmd_id = cmd["id"] + 1
+            sock.sendall(_build_ws_client_frame(json.dumps(cmd)))
+        self.applied_sessions.add(key)
+
+    def _wait_browser_ws_url(self, max_wait_sec: float = 15.0) -> str | None:
+        deadline = time.monotonic() + max_wait_sec
+        while not self._stop_evt.is_set() and time.monotonic() < deadline:
+            ver = _fetch_cdp_json(self.cdp_port, "/json/version", timeout=1.2)
+            if isinstance(ver, dict) and ver.get("webSocketDebuggerUrl"):
+                return str(ver["webSocketDebuggerUrl"])
+            time.sleep(0.35)
+        return None
+
+    def _run_loop(self) -> None:
+        ws_url = self._wait_browser_ws_url(max_wait_sec=15.0)
+        if not ws_url or self._stop_evt.is_set():
+            if not self._stop_evt.is_set():
+                self.last_error = f"127.0.0.1:{self.cdp_port} CDP 端口未就绪"
+            return
+
+        sock: socket.socket | None = None
+        try:
+            sock = _ws_handshake(ws_url, timeout=3.0)
+            sock.settimeout(1.5)
+            with self._lock:
+                self._sock = sock
+            self.connected = True
+            self.last_error = None
+
+            # 先尝试在 browser 根上下文设置，再启用扁平化自动附着，绝不发送 Runtime.enable
+            self._apply_to_session(sock, None)
+            self._send_cmd(
+                sock,
+                "Target.setAutoAttach",
+                {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
+            )
+            get_targets_id = self._send_cmd(sock, "Target.getTargets", {})
+
+            while not self._stop_evt.is_set():
+                try:
+                    frame = _read_ws_frame(sock)
+                except socket.timeout:
+                    continue
+                if frame is None:
+                    break
+                opcode, payload = frame
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    # 回复 Pong
+                    sock.sendall(_build_ws_client_frame(payload.decode("utf-8", errors="ignore"), opcode=0xA))
+                    continue
+                if opcode != 0x1:
+                    continue
+
+                try:
+                    event = json.loads(payload.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    continue
+
+                if event.get("method") == "Target.attachedToTarget":
+                    params = event.get("params") or {}
+                    sess = params.get("sessionId")
+                    if isinstance(sess, str) and sess:
+                        self._apply_to_session(sock, sess)
+                elif event.get("id") == get_targets_id:
+                    infos = (event.get("result") or {}).get("targetInfos") or []
+                    for info in infos:
+                        if not isinstance(info, dict):
+                            continue
+                        tid = info.get("targetId")
+                        ttype = str(info.get("type") or "")
+                        if isinstance(tid, str) and ttype in ("page", "iframe", "worker", "service_worker"):
+                            self._send_cmd(
+                                sock,
+                                "Target.attachToTarget",
+                                {"targetId": tid, "flatten": True},
+                            )
+        except Exception as exc:  # noqa: BLE001
+            if not self._stop_evt.is_set():
+                self.last_error = str(exc)
+        finally:
+            self.connected = False
+            with self._lock:
+                self._sock = None
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+
+_GUARDS_LOCK = threading.Lock()
+_GUARDS: dict[str, CdpTimezoneGuard] = {}
+
+
+def start_cdp_timezone_guard(
+    account_id: str,
+    cdp_port: int,
+    timezone: str,
+    locale: str,
+) -> dict[str, Any]:
+    """启动或替换指定账号的 CDP 时区/语言守护线程。"""
+    with _GUARDS_LOCK:
+        old = _GUARDS.pop(account_id, None)
+    if old is not None:
+        old.stop()
+
+    guard = CdpTimezoneGuard(account_id, cdp_port, timezone, locale)
+    with _GUARDS_LOCK:
+        _GUARDS[account_id] = guard
+    guard.start()
+    return guard.status()
+
+
+def stop_cdp_timezone_guard(account_id: str) -> None:
+    """停止指定账号的 CDP 时区守护线程。"""
+    with _GUARDS_LOCK:
+        guard = _GUARDS.pop(account_id, None)
+    if guard is not None:
+        guard.stop()
+
+
+def get_cdp_guard_status(account_id: str) -> dict[str, Any]:
+    """查询指定账号当前 CDP 时区守护状态。"""
+    with _GUARDS_LOCK:
+        guard = _GUARDS.get(account_id)
+    if guard is None:
+        return {
+            "active": False,
+            "connected": False,
+            "cdp_port": None,
+            "timezone": "",
+            "locale": "",
+            "applied_count": 0,
+            "last_error": None,
+        }
+    return guard.status()

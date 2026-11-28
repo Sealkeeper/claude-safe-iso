@@ -1,0 +1,27 @@
+# 本地真实配置与密钥（严禁提交）
+config/accounts.yaml
+config/accounts.local.yaml
+config/secrets.env
+config/*.secret.*
+
+# 运行时生成数据、隔离 Profile、Mihomo 配置、PID 与日志
+runtime/
+bin/mihomo.exe
+bin/*.exe
+*.log
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+.eggs/
+*.egg-info/
+
+# IDE / 系统垃圾文件
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

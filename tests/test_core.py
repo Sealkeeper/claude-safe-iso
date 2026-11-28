@@ -1,0 +1,1115 @@
+"""核心模块单元测试：配置与密钥分离、Mihomo 链式代理、Cloudflare Trace IP 锁、启动参数与 netstat 防漏审计。"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from claude_iso.config import ConfigError, init_config_files, load_config, parse_env_file
+from claude_iso.launchers import (
+    build_browser_spec,
+    build_claude_code_docker_spec,
+    build_claude_code_native_spec,
+    build_claude_code_wsl_spec,
+    build_claude_desktop_spec,
+    seed_chromium_preferences,
+)
+from claude_iso.mihomo import build_mihomo_config, write_mihomo_config
+from claude_iso.monitor import (
+    ProcInfo,
+    audit_account_connections,
+    is_public_ip,
+    is_tun_fake_ip,
+    parse_endpoint,
+    parse_netstat_output,
+    render_plain_dashboard,
+)
+from claude_iso.utils import PROJECT_ROOT, StateStore
+from claude_iso.verifier import parse_cloudflare_trace, parse_ip_purity_payload, verify_account_egress
+
+
+def _write_sample_project(tmp_dir: Path, secrets_extra: str = "", accounts_override: dict | None = None) -> tuple[Path, Path]:
+    cfg_dir = tmp_dir / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    base_accounts = {
+        "global": {
+            "mihomo_bin": "auto",
+            "chrome_bin": "auto",
+            "edge_bin": "auto",
+            "claude_desktop_bin": "auto",
+            "runtime_dir": str(tmp_dir / "runtime"),
+            "trace_urls": ["http://trace.test/cdn-cgi/trace"],
+            "trace_timeout_sec": 5,
+            "strict_ip_lock": True,
+            "browser_proxy_scheme": "socks5",
+            "docker_image": "claude-iso-code:latest",
+            "docker_block_direct_dns": True,
+            "bootstrap_dns": ["223.5.5.5"],
+        },
+        "accounts": {
+            "acc1": {
+                "display_name": "Acc1 US West",
+                "enabled": True,
+                "mihomo_port": 17891,
+                "controller_port": 27891,
+                "allow_wsl_lan": False,
+                "ipv6": False,
+                "expected_exit_ip": "203.0.113.11",
+                "expected_country": "US",
+                "strict_ip_lock": True,
+                "timezone": "America/Los_Angeles",
+                "language": "en-US",
+                "locale": "en_US.UTF-8",
+                "relay": {
+                    "type": "ss",
+                    "server": "${ACC1_RELAY_SERVER}",
+                    "port": 443,
+                    "cipher": "aes-256-gcm",
+                    "password": "${ACC1_RELAY_PASSWORD}",
+                    "udp": True,
+                },
+                "exit": {
+                    "type": "socks5",
+                    "server": "${ACC1_EXIT_SERVER}",
+                    "port": 1080,
+                    "username": "${ACC1_EXIT_USER}",
+                    "password": "${ACC1_EXIT_PASS}",
+                    "udp": True,
+                },
+                "browser": {"default": "chrome", "start_url": "https://claude.ai"},
+                "claude_desktop": {"isolate_appdata": True},
+                "claude_code": {
+                    "backend": "docker",
+                    "workspace_dir": str(tmp_dir),
+                    "wsl_distro": "claude-acc1",
+                    "wsl_network_mode": "auto",
+                },
+            },
+            "acc2": {
+                "display_name": "Acc2 US East",
+                "enabled": True,
+                "mihomo_port": 17892,
+                "controller_port": 27892,
+                "allow_wsl_lan": True,
+                "ipv6": False,
+                "expected_exit_ip": "203.0.113.22",
+                "expected_country": "US",
+                "strict_ip_lock": True,
+                "timezone": "America/New_York",
+                "language": "en-US",
+                "locale": "en_US.UTF-8",
+                "relay": {
+                    "type": "trojan",
+                    "server": "${ACC2_RELAY_SERVER}",
+                    "port": 443,
+                    "password": "${ACC2_RELAY_PASSWORD}",
+                },
+                "exit": {
+                    "type": "http",
+                    "server": "${ACC2_EXIT_SERVER}",
+                    "port": 8080,
+                    "username": "${ACC2_EXIT_USER}",
+                    "password": "${ACC2_EXIT_PASS}",
+                    "udp": True,
+                },
+                "browser": {"default": "edge", "start_url": "https://claude.ai"},
+                "claude_desktop": {"isolate_appdata": True},
+                "claude_code": {
+                    "backend": "wsl",
+                    "workspace_dir": str(tmp_dir),
+                    "wsl_distro": "claude-acc2",
+                    "wsl_network_mode": "nat",
+                },
+            },
+        },
+    }
+    if accounts_override:
+        base_accounts.update(accounts_override)
+
+    cfg_path = cfg_dir / "accounts.yaml"
+    cfg_path.write_text(yaml.safe_dump(base_accounts, sort_keys=False), encoding="utf-8")
+
+    sec_path = cfg_dir / "secrets.env"
+    sec_content = (
+        "# test secrets\n"
+        "ACC1_RELAY_SERVER=198.51.100.1\n"
+        "export ACC1_RELAY_PASSWORD='secret-relay-1'\n"
+        'ACC1_EXIT_SERVER="198.51.100.11"\n'
+        "ACC1_EXIT_USER=user1\n"
+        "ACC1_EXIT_PASS=pass1\n"
+        "ACC2_RELAY_SERVER=198.51.100.2\n"
+        "ACC2_RELAY_PASSWORD=secret-relay-2\n"
+        "ACC2_EXIT_SERVER=198.51.100.22\n"
+        "ACC2_EXIT_USER=user2\n"
+        "ACC2_EXIT_PASS=pass2\n"
+        + secrets_extra
+    )
+    sec_path.write_text(sec_content, encoding="utf-8")
+    return cfg_path, sec_path
+
+
+class ConfigAndSecretTests(unittest.TestCase):
+    def test_example_templates_load_cleanly(self) -> None:
+        app_cfg = load_config(
+            config_path=PROJECT_ROOT / "config" / "accounts.example.yaml",
+            secrets_path=PROJECT_ROOT / "config" / "secrets.example.env",
+        )
+        self.assertIn("acc1", app_cfg.accounts)
+        self.assertIn("acc2", app_cfg.accounts)
+        self.assertIn("acc3", app_cfg.accounts)
+        # 示例模板使用 CHANGE_ME_，应被检测出来阻止误直接启动
+        with self.assertRaises(ConfigError):
+            app_cfg.accounts["acc1"].ensure_secrets_ready()
+
+    def test_secret_interpolation_and_plaintext_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            env_map = parse_env_file(sec_path)
+            self.assertEqual(env_map["ACC1_RELAY_PASSWORD"], "secret-relay-1")
+            self.assertEqual(env_map["ACC1_EXIT_SERVER"], "198.51.100.11")
+
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            acc1.ensure_secrets_ready()
+            self.assertEqual(acc1.relay["password"], "secret-relay-1")
+            self.assertEqual(acc1.exit_proxy["password"], "pass1")
+            self.assertEqual(app_cfg.warnings, [])
+
+            # 写入明文密码应触发安全提示
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc1"]["relay"]["password"] = "raw-plaintext-pass"
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            app_cfg_warn = load_config(config_path=cfg_path, secrets_path=sec_path)
+            self.assertTrue(any("疑似直接写死明文" in w for w in app_cfg_warn.warnings))
+
+    def test_port_collision_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc2"]["mihomo_port"] = 17891
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(config_path=cfg_path, secrets_path=sec_path)
+
+    def test_init_does_not_overwrite_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_dir = tmp / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "accounts.example.yaml").write_text("global: {}\n", encoding="utf-8")
+            (cfg_dir / "secrets.example.env").write_text("A=1\n", encoding="utf-8")
+            init_config_files(base_dir=tmp)
+            (cfg_dir / "secrets.env").write_text("A=REAL\n", encoding="utf-8")
+            init_config_files(base_dir=tmp, force=False)
+            self.assertEqual((cfg_dir / "secrets.env").read_text(encoding="utf-8"), "A=REAL\n")
+
+
+class MihomoChainTests(unittest.TestCase):
+    def test_dialer_proxy_chain_and_no_direct_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+
+            acc1 = app_cfg.get_account("acc1")
+            m1 = build_mihomo_config(acc1, app_cfg.global_cfg, controller_secret="tok1")
+            self.assertEqual(m1["mixed-port"], 17891)
+            self.assertEqual(m1["bind-address"], "127.0.0.1")
+            self.assertFalse(m1["allow-lan"])
+            self.assertEqual(m1["rules"], ["MATCH,CHAIN-acc1"])
+            self.assertEqual(m1["proxies"][0]["name"], "relay-acc1")
+            self.assertEqual(m1["proxies"][1]["name"], "exit-acc1")
+            self.assertEqual(m1["proxies"][1]["dialer-proxy"], "relay-acc1")
+            self.assertTrue(m1["proxies"][1]["udp"])
+
+            acc2 = app_cfg.get_account("acc2")
+            m2 = build_mihomo_config(acc2, app_cfg.global_cfg, controller_secret="tok2")
+            self.assertEqual(m2["bind-address"], "*")
+            self.assertTrue(m2["allow-lan"])
+            self.assertIn("172.16.0.0/12", m2["lan-allowed-ips"])
+            # HTTP 出口不携带 udp 字段
+            self.assertNotIn("udp", m2["proxies"][1])
+            self.assertEqual(m2["proxies"][1]["dialer-proxy"], "relay-acc2")
+
+            out_path = write_mihomo_config(acc1, app_cfg.global_cfg, controller_secret="tok1")
+            self.assertTrue(out_path.is_file())
+            parsed = yaml.safe_load(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["mixed-port"], 17891)
+
+
+class VerifierTests(unittest.TestCase):
+    def test_parse_cloudflare_trace(self) -> None:
+        sample = "fl=12f34\nh=www.cloudflare.com\nip=203.0.113.11\nloc=US\ncolo=LAX\nwarp=off\n"
+        parsed = parse_cloudflare_trace(sample)
+        self.assertEqual(parsed["ip"], "203.0.113.11")
+        self.assertEqual(parsed["loc"], "US")
+        self.assertEqual(parsed["colo"], "LAX")
+
+    def test_verify_egress_ip_lock_and_proxy_isolation(self) -> None:
+        response_state = {"body": "ip=203.0.113.11\nloc=US\ncolo=LAX\nwarp=off\n"}
+        captured_proxies: list[dict[str, str]] = []
+
+        class FakeResponse(io.BytesIO):
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                self.close()
+
+        class FakeOpener:
+            def open(self, req: object, timeout: float = 0) -> FakeResponse:
+                return FakeResponse(response_state["body"].encode("utf-8"))
+
+        def fake_build_opener(handler: object) -> FakeOpener:
+            captured_proxies.append(dict(getattr(handler, "proxies", {})))
+            return FakeOpener()
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+            acc1 = app_cfg.get_account("acc1")
+
+            # 0) Mihomo 端口未监听 -> 直接拦截
+            with patch("claude_iso.verifier.is_tcp_port_open", return_value=False):
+                down_res = verify_account_egress(acc1, app_cfg.global_cfg, state_store=store)
+                self.assertFalse(down_res.ok)
+                self.assertIn("未监听", down_res.reason)
+
+            with (
+                patch("claude_iso.verifier.is_tcp_port_open", return_value=True),
+                patch("claude_iso.verifier.urllib.request.build_opener", side_effect=fake_build_opener),
+            ):
+                # 1) 出口 IP 与期望一致 -> 放行，且确认显式走账号专属代理端口
+                ok_res = verify_account_egress(acc1, app_cfg.global_cfg, state_store=store)
+                self.assertTrue(ok_res.ok)
+                self.assertEqual(ok_res.actual_ip, "203.0.113.11")
+                self.assertEqual(ok_res.loc, "US")
+                self.assertEqual(
+                    captured_proxies[-1],
+                    {"http": "http://127.0.0.1:17891", "https": "http://127.0.0.1:17891"},
+                )
+
+                # 2) 出口 IP 漂移 -> 拒绝启动
+                response_state["body"] = "ip=198.51.100.99\nloc=US\ncolo=SJC\nwarp=off\n"
+                bad_res = verify_account_egress(acc1, app_cfg.global_cfg, state_store=store)
+                self.assertFalse(bad_res.ok)
+                self.assertEqual(bad_res.actual_ip, "198.51.100.99")
+                self.assertIn("漂移", bad_res.reason)
+
+                # 3) 出口国家不匹配 -> 拒绝启动
+                response_state["body"] = "ip=203.0.113.11\nloc=SG\ncolo=SIN\nwarp=off\n"
+                country_res = verify_account_egress(acc1, app_cfg.global_cfg, state_store=store)
+                self.assertFalse(country_res.ok)
+                self.assertIn("出口国家不匹配", country_res.reason)
+
+                saved = store.load("acc1")
+                self.assertFalse(saved["last_check"]["ok"])
+
+
+class LauncherSpecTests(unittest.TestCase):
+    def test_browser_desktop_docker_wsl_specs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            acc2 = app_cfg.get_account("acc2")
+
+            # Chrome spec + Preferences 加固
+            b_spec = build_browser_spec(acc1, app_cfg.global_cfg, browser_kind="chrome", dry_run=True)
+            joined = " ".join(b_spec.command)
+            self.assertIn("--proxy-server=socks5://127.0.0.1:17891", joined)
+            self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", joined)
+            self.assertIn("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1", joined)
+            self.assertIn("--disable-quic", joined)
+            self.assertIn("--lang=en-US", joined)
+            self.assertEqual(b_spec.env["TZ"], "America/Los_Angeles")
+
+            # 验证 seed_chromium_preferences 保留既有配置
+            prof = tmp / "prof"
+            (prof / "Default").mkdir(parents=True)
+            (prof / "Default" / "Preferences").write_text(json.dumps({"custom_keep": 123}), encoding="utf-8")
+            prefs_file = seed_chromium_preferences(prof, "en-US")
+            prefs = json.loads(prefs_file.read_text(encoding="utf-8"))
+            self.assertEqual(prefs["custom_keep"], 123)
+            self.assertEqual(prefs["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp")
+            self.assertEqual(prefs["intl"]["accept_languages"], "en-US,en")
+
+            # Claude Desktop spec
+            d_spec = build_claude_desktop_spec(acc1, app_cfg.global_cfg, dry_run=True)
+            d_joined = " ".join(d_spec.command)
+            self.assertIn("--user-data-dir=", d_joined)
+            self.assertIn("--proxy-server=http://127.0.0.1:17891", d_joined)
+            self.assertEqual(d_spec.env["HTTPS_PROXY"], "http://127.0.0.1:17891")
+            self.assertIn("AppData", d_spec.env["APPDATA"])
+
+            # Docker Claude Code spec
+            dk_spec = build_claude_code_docker_spec(acc1, app_cfg.global_cfg, dry_run=True)
+            dk_joined = " ".join(dk_spec.command)
+            self.assertIn("HTTPS_PROXY=http://host.docker.internal:17891", dk_joined)
+            self.assertIn("TZ=America/Los_Angeles", dk_joined)
+            self.assertIn("CLAUDE_ISO_EXPECTED_IP=203.0.113.11", dk_joined)
+            self.assertIn("--dns 127.0.0.1", dk_joined)
+
+            # WSL2 Claude Code spec
+            wsl_spec = build_claude_code_wsl_spec(acc2, app_cfg.global_cfg, dry_run=True)
+            wsl_joined = " ".join(wsl_spec.command)
+            self.assertIn("-d claude-acc2", wsl_joined)
+            self.assertIn("17892", wsl_joined)
+            self.assertIn("America/New_York", wsl_joined)
+            self.assertIn("203.0.113.22", wsl_joined)
+
+
+class NetstatMonitorTests(unittest.TestCase):
+    def test_parse_endpoint_and_public_ip(self) -> None:
+        self.assertEqual(parse_endpoint("127.0.0.1:17891"), ("127.0.0.1", 17891))
+        self.assertEqual(parse_endpoint("[fe80::1%12]:5353"), ("fe80::1", 5353))
+        self.assertEqual(parse_endpoint("*:*"), (None, None))
+
+        self.assertFalse(is_public_ip("127.0.0.1"))
+        self.assertFalse(is_public_ip("192.168.1.10"))
+        self.assertFalse(is_public_ip("10.0.0.1"))
+        self.assertFalse(is_public_ip("0.0.0.0"))
+        self.assertFalse(is_public_ip("fe80::1"))
+        self.assertTrue(is_public_ip("104.18.2.1"))
+        self.assertTrue(is_public_ip("2606:4700::1"))
+
+    def test_netstat_leak_detection_and_dashboard_render(self) -> None:
+        sample_netstat = """
+活动连接
+
+  协议   本地地址               外部地址               状态            PID
+  TCP    127.0.0.1:17891        0.0.0.0:0              LISTENING       100
+  TCP    192.168.1.5:50001      198.51.100.1:443       ESTABLISHED     100
+  TCP    192.168.1.5:50002      8.8.8.8:443            ESTABLISHED     100
+  TCP    127.0.0.1:51001        127.0.0.1:17891        ESTABLISHED     201
+  TCP    192.168.1.5:51002      104.18.2.1:443         ESTABLISHED     201
+  UDP    0.0.0.0:5353           *:*                                    201
+  UDP    0.0.0.0:54321          *:*                                    201
+  UDP    192.168.1.5:55555      1.1.1.1:443                            201
+"""
+        conns = parse_netstat_output(sample_netstat)
+        self.assertEqual(len(conns), 8)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            profile_path = (app_cfg.global_cfg.runtime_dir / "profiles" / "acc1" / "chrome").resolve()
+            procs = {
+                100: ProcInfo(pid=100, ppid=1, name="mihomo.exe", cmdline="mihomo.exe -f config.yaml"),
+                200: ProcInfo(
+                    pid=200,
+                    ppid=1,
+                    name="chrome.exe",
+                    cmdline=f"chrome.exe --user-data-dir={profile_path}",
+                ),
+                # 模拟 Chrome 子进程（Network Service）
+                201: ProcInfo(pid=201, ppid=200, name="chrome.exe", cmdline="chrome.exe --type=utility"),
+            }
+            state = {
+                "account_id": "acc1",
+                "mihomo": {"pid": 100, "port": 17891},
+                "last_check": {"ok": True, "actual_ip": "203.0.113.11", "loc": "US", "colo": "LAX"},
+                "apps": [{"kind": "chrome", "pid": 200}],
+            }
+            mihomo_st = {"running": True, "pid": 100, "port": 17891}
+
+            audit = audit_account_connections(
+                account=acc1,
+                global_cfg=app_cfg.global_cfg,
+                state=state,
+                mihomo_status=mihomo_st,
+                connections=conns,
+                procs=procs,
+                running_containers=set(),
+                relay_ips_override={"198.51.100.1"},
+            )
+
+            self.assertEqual(audit.proxied_tcp_count, 1)
+            self.assertEqual(audit.mdns_udp_count, 1)
+            self.assertEqual(len(audit.tcp_leaks), 1)
+            self.assertEqual(audit.tcp_leaks[0].category, "PUBLIC_TCP_DIRECT")
+            self.assertEqual(audit.tcp_leaks[0].pid, 201)
+
+            # 1 条公网直连 UDP (CRITICAL) + 1 条非回环临时 UDP (WARN)
+            self.assertEqual(len(audit.udp_leaks), 2)
+            categories = {f.category for f in audit.udp_leaks}
+            self.assertEqual(categories, {"PUBLIC_UDP_DIRECT", "NON_LOOPBACK_UDP"})
+
+            # Mihomo 连接 8.8.8.8:443 非中转/非引导 DNS -> 告警
+            self.assertEqual(len(audit.mihomo_warnings), 1)
+            self.assertEqual(audit.mihomo_warnings[0].category, "MIHOMO_UNEXPECTED_DIRECT")
+            self.assertTrue(audit.has_critical_leak)
+
+            rendered = render_plain_dashboard([audit])
+            self.assertIn("acc1", rendered)
+            self.assertIn("PUBLIC", rendered + " ".join(f.category for f in audit.all_findings))
+            self.assertIn("104.18.2.1:443", rendered)
+
+
+class CliParsingTests(unittest.TestCase):
+    def test_start_options_after_positional_and_passthrough(self) -> None:
+        from claude_iso.cli import parse_cli_args
+
+        ns1 = parse_cli_args(["start", "acc1", "chrome", "--dry-run"])
+        self.assertTrue(ns1.dry_run)
+        self.assertEqual(ns1.account, "acc1")
+        self.assertEqual(ns1.target, "chrome")
+        self.assertEqual(ns1.extra_args, [])
+
+        ns2 = parse_cli_args(
+            ["start", "acc1", "code", "--backend", "docker", "--dry-run", "--", "--model", "sonnet"]
+        )
+        self.assertTrue(ns2.dry_run)
+        self.assertEqual(ns2.backend, "docker")
+        self.assertEqual(ns2.extra_args, ["--model", "sonnet"])
+
+
+class ConfigEditorAndGuiTests(unittest.TestCase):
+    def test_save_account_keeps_secrets_separated(self) -> None:
+        from claude_iso.config_editor import read_account_secret_values, save_account_profile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            save_account_profile(
+                config_path=cfg_path,
+                secrets_path=sec_path,
+                account_id="acc1",
+                profile={
+                    "display_name": "Updated Acc1",
+                    "enabled": True,
+                    "mihomo_port": 17891,
+                    "controller_port": 27891,
+                    "expected_exit_ip": "203.0.113.55",
+                    "expected_country": "US",
+                    "strict_ip_lock": True,
+                    "timezone": "America/Los_Angeles",
+                    "language": "en-US",
+                    "locale": "en_US.UTF-8",
+                    "allow_wsl_lan": False,
+                    "ipv6": False,
+                    "relay_type": "ss",
+                    "relay_port": 443,
+                    "relay_cipher": "aes-256-gcm",
+                    "relay_udp": True,
+                    "exit_type": "socks5",
+                    "exit_port": 1080,
+                    "exit_udp": True,
+                    "exit_tls": False,
+                    "browser_default": "chrome",
+                    "browser_start_url": "https://claude.ai",
+                    "isolate_appdata": True,
+                    "code_backend": "docker",
+                    "workspace_dir": str(tmp),
+                    "wsl_distro": "claude-acc1",
+                    "wsl_network_mode": "auto",
+                },
+                secrets_values={
+                    "relay_server": "new-relay.example.com",
+                    "relay_password": "SUPER_SECRET_PASSWORD_999",
+                    "exit_server": "198.51.100.55",
+                    "exit_user": "res_user_1",
+                    "exit_pass": "SUPER_SECRET_EXIT_999",
+                },
+            )
+            # accounts.yaml 中严禁出现真实明文密码
+            yaml_text = cfg_path.read_text(encoding="utf-8")
+            self.assertNotIn("SUPER_SECRET_PASSWORD_999", yaml_text)
+            self.assertNotIn("SUPER_SECRET_EXIT_999", yaml_text)
+            self.assertIn("${ACC1_RELAY_PASSWORD}", yaml_text)
+            self.assertIn("${ACC1_EXIT_PASS}", yaml_text)
+
+            # secrets.env 中应保存真实密码且可正确加载
+            sec_vals = read_account_secret_values("acc1", sec_path)
+            self.assertEqual(sec_vals["relay_password"], "SUPER_SECRET_PASSWORD_999")
+            self.assertEqual(sec_vals["exit_pass"], "SUPER_SECRET_EXIT_999")
+
+            reloaded = load_config(config_path=cfg_path, secrets_path=sec_path)
+            self.assertEqual(reloaded.get_account("acc1").expected_exit_ips, ("203.0.113.55",))
+            self.assertEqual(reloaded.warnings, [])
+
+    def test_gui_bridge_and_ui_assets_smoke(self) -> None:
+        import os
+
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        from claude_iso.gui import UI_DIR, DesktopBridge
+
+        self.assertTrue((UI_DIR / "index.html").is_file())
+        self.assertTrue((UI_DIR / "app.css").is_file())
+        self.assertTrue((UI_DIR / "app.js").is_file())
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            bridge = DesktopBridge(
+                parent_window=None,
+                config_path=cfg_path,
+                secrets_path=sec_path,
+                auto_monitor=False,
+            )
+            boot = json.loads(bridge.getBootstrapState())
+            self.assertEqual(len(boot["accounts"]), 2)
+            self.assertEqual(boot["accounts"][0]["account_id"], "acc1")
+            self.assertEqual(boot["accounts"][0]["mihomo_port"], 17891)
+
+            # YAML 预览对密码脱敏
+            yaml_preview = bridge.previewMihomoYaml("acc1")
+            self.assertIn("dialer-proxy: relay-acc1", yaml_preview)
+            self.assertNotIn("secret-relay-1", yaml_preview)
+            self.assertIn("********", yaml_preview)
+
+            # Dry-Run 预览含 Web App 与本机 Claude Code
+            dry_preview = bridge.previewDryRun("acc1")
+            self.assertIn("--app=https://claude.ai", dry_preview)
+            self.assertIn("claude_code_native", dry_preview)
+
+            # 创建与删除账号闭环
+            res_create = json.loads(bridge.createAccount("acc9"))
+            self.assertTrue(res_create["ok"])
+            res_del = json.loads(bridge.deleteAccount("acc9"))
+            self.assertTrue(res_del["ok"])
+
+            bridge.shutdown()
+            app.processEvents()
+
+
+class V02UpgradeTests(unittest.TestCase):
+    def test_ip_purity_scoring_and_datacenter_gate(self) -> None:
+        res_info = parse_ip_purity_payload(
+            {
+                "is_datacenter": False,
+                "is_vpn": False,
+                "is_proxy": False,
+                "is_tor": False,
+                "is_abuser": False,
+                "company": {"name": "Comcast", "type": "isp"},
+                "asn": {"asn": 7922, "org": "Comcast Cable"},
+                "location": {"country_code": "US", "city": "Los Angeles", "timezone": "America/Los_Angeles"},
+            },
+            source="https://api.ipapi.is/",
+        )
+        self.assertTrue(res_info.is_residential)
+        self.assertGreaterEqual(res_info.trust_score or 0, 90)
+        self.assertEqual(res_info.geo_timezone, "America/Los_Angeles")
+
+        dc_info = parse_ip_purity_payload(
+            {
+                "is_datacenter": True,
+                "is_vpn": False,
+                "is_proxy": True,
+                "is_tor": False,
+                "is_abuser": False,
+                "company": {"name": "CloudHost", "type": "hosting"},
+                "asn": {"asn": 14061, "org": "DigitalOcean"},
+                "location": {"country_code": "US", "city": "New York", "timezone": "America/New_York"},
+            },
+            source="https://api.ipapi.is/",
+        )
+        self.assertTrue(dc_info.is_datacenter)
+        self.assertLess(dc_info.trust_score or 100, 40)
+
+    def test_tun_fake_ip_detection_and_webapp_native_specs(self) -> None:
+        self.assertTrue(is_tun_fake_ip("198.18.0.42"))
+        self.assertFalse(is_public_ip("198.18.0.42"))
+
+        sample_netstat = "  TCP    192.168.1.5:51000      198.18.0.42:443        ESTABLISHED     201\n"
+        conns = parse_netstat_output(sample_netstat)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            procs = {201: ProcInfo(pid=201, ppid=1, name="chrome.exe", cmdline="chrome")}
+            state = {"account_id": "acc1", "mihomo": None, "last_check": None, "apps": [{"kind": "chrome", "pid": 201}]}
+            audit = audit_account_connections(
+                account=acc1,
+                global_cfg=app_cfg.global_cfg,
+                state=state,
+                mihomo_status={"running": False, "pid": None, "port": 17891},
+                connections=conns,
+                procs=procs,
+                running_containers=set(),
+                relay_ips_override=set(),
+            )
+            self.assertEqual(audit.tun_fake_ip_count, 1)
+            self.assertEqual(len(audit.tun_warnings), 1)
+            self.assertEqual(audit.tun_warnings[0].category, "TUN_FAKE_IP_BYPASS")
+            self.assertEqual(len(audit.tcp_leaks), 0)
+
+            # Web App 无边框独立窗口 + 本机轻量 Claude Code
+            wa = build_browser_spec(acc1, app_cfg.global_cfg, app_mode=True, dry_run=True)
+            self.assertEqual(wa.kind, "chrome_webapp")
+            self.assertIn("--app=https://claude.ai", " ".join(wa.command))
+
+            nat = build_claude_code_native_spec(acc1, app_cfg.global_cfg, dry_run=True)
+            self.assertEqual(nat.kind, "claude_code_native")
+            self.assertEqual(nat.env["HTTPS_PROXY"], "http://127.0.0.1:17891")
+            self.assertIn("claude-code-native", nat.env["CLAUDE_CONFIG_DIR"])
+
+
+class V10UpgradeTests(unittest.TestCase):
+    def test_multi_relay_failover_mihomo_config_and_monitor_whitelist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(
+                tmp,
+                secrets_extra="ACC1_FB1_SERVER=198.51.100.88\nACC1_FB1_PASSWORD=fb-pass-1\n",
+            )
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc1"]["relay_strategy"] = "url-test"
+            raw["accounts"]["acc1"]["relay_fallbacks"] = [
+                {
+                    "type": "ss",
+                    "server": "${ACC1_FB1_SERVER}",
+                    "port": 8443,
+                    "cipher": "aes-256-gcm",
+                    "password": "${ACC1_FB1_PASSWORD}",
+                }
+            ]
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            acc1.ensure_secrets_ready()
+            self.assertEqual(acc1.cdp_port, 37891)
+
+            mcfg = build_mihomo_config(acc1, app_cfg.global_cfg, controller_secret="s")
+            proxy_names = [p["name"] for p in mcfg["proxies"]]
+            self.assertEqual(proxy_names, ["relay-acc1", "relay-acc1-fb1", "exit-acc1"])
+            self.assertEqual(mcfg["proxies"][2]["dialer-proxy"], "RELAY-POOL-acc1")
+            pool = next(g for g in mcfg["proxy-groups"] if g["name"] == "RELAY-POOL-acc1")
+            self.assertEqual(pool["type"], "url-test")
+            self.assertEqual(pool["proxies"], ["relay-acc1", "relay-acc1-fb1"])
+
+            # Mihomo 连接备用中转 IP 时不应被误报为 MIHOMO_UNEXPECTED_DIRECT
+            sample_netstat = "  TCP    192.168.1.5:50010      198.51.100.88:8443     ESTABLISHED     100\n"
+            conns = parse_netstat_output(sample_netstat)
+            procs = {100: ProcInfo(pid=100, ppid=1, name="mihomo.exe", cmdline="mihomo.exe")}
+            state = {"account_id": "acc1", "mihomo": {"pid": 100, "port": 17891}, "apps": []}
+            audit = audit_account_connections(
+                account=acc1,
+                global_cfg=app_cfg.global_cfg,
+                state=state,
+                mihomo_status={"running": True, "pid": 100, "port": 17891},
+                connections=conns,
+                procs=procs,
+            )
+            self.assertEqual(audit.mihomo_warnings, [])
+
+    def test_clash_verge_discovery_and_secret_separated_import(self) -> None:
+        from claude_iso.clash_import import (
+            discover_clash_verge_profiles,
+            import_clash_node_to_account,
+            remove_relay_fallback,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            cv_dir = tmp / "clash-verge"
+            (cv_dir / "profiles").mkdir(parents=True)
+            (cv_dir / "profiles.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "items": [
+                            {"uid": "p1", "type": "remote", "name": "TestSub", "file": "sub1.yaml"},
+                            {"uid": "m1", "type": "merge", "file": "merge.yaml"},
+                        ]
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+            (cv_dir / "profiles" / "sub1.yaml").write_text(
+                yaml.safe_dump(
+                    {
+                        "proxies": [
+                            {
+                                "name": "US-Plugin-SS",
+                                "type": "ss",
+                                "server": "relay.secret-provider.example",
+                                "port": 443,
+                                "cipher": "chacha20-ietf-poly1305",
+                                "password": "CLASH_SS_SECRET_XYZ",
+                                "plugin": "obfs",
+                                "plugin-opts": {"mode": "tls", "host": "cdn.example.com"},
+                                "udp": True,
+                            },
+                            {
+                                "name": "JP-HTTP-Relay",
+                                "type": "http",
+                                "server": "203.0.113.77",
+                                "port": 8080,
+                                "username": "http_u",
+                                "password": "CLASH_HTTP_SECRET_ABC",
+                                "tls": True,
+                            },
+                        ]
+                    },
+                    sort_keys=False,
+                ),
+                encoding="utf-8",
+            )
+
+            disc = discover_clash_verge_profiles(base_dir=cv_dir)
+            self.assertTrue(disc["found"])
+            self.assertEqual(len(disc["nodes"]), 2)
+            disc_json = json.dumps(disc, ensure_ascii=False)
+            self.assertNotIn("CLASH_SS_SECRET_XYZ", disc_json)
+            self.assertNotIn("CLASH_HTTP_SECRET_ABC", disc_json)
+
+            # 导入为主中转 + 追加备用中转
+            import_clash_node_to_account(
+                cfg_path, sec_path, "acc1", "sub1.yaml", 0, role="relay", base_dir=cv_dir
+            )
+            import_clash_node_to_account(
+                cfg_path, sec_path, "acc1", "sub1.yaml", 1, role="fallback", base_dir=cv_dir
+            )
+            yaml_txt = cfg_path.read_text(encoding="utf-8")
+            self.assertNotIn("CLASH_SS_SECRET_XYZ", yaml_txt)
+            self.assertNotIn("CLASH_HTTP_SECRET_ABC", yaml_txt)
+            self.assertNotIn("relay.secret-provider.example", yaml_txt)
+            self.assertIn("plugin: obfs", yaml_txt)
+
+            loaded = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = loaded.get_account("acc1")
+            acc1.ensure_secrets_ready()
+            self.assertEqual(acc1.relay["password"], "CLASH_SS_SECRET_XYZ")
+            self.assertEqual(acc1.relay["plugin-opts"]["mode"], "tls")
+            self.assertEqual(len(acc1.relay_fallbacks), 1)
+            self.assertEqual(acc1.relay_fallbacks[0]["password"], "CLASH_HTTP_SECRET_ABC")
+            self.assertEqual(loaded.warnings, [])
+
+            remove_relay_fallback(cfg_path, sec_path, "acc1", 0)
+            reloaded2 = load_config(config_path=cfg_path, secrets_path=sec_path)
+            self.assertEqual(len(reloaded2.get_account("acc1").relay_fallbacks), 0)
+
+    def test_multi_source_ip_purity_aggregation_and_breakdown(self) -> None:
+        from claude_iso.verifier import aggregate_ip_purity_sources
+
+        # 1) 双 ISP 高分 + 3/3 国家共识
+        good = aggregate_ip_purity_sources(
+            ipapi_data={
+                "is_datacenter": False,
+                "is_vpn": False,
+                "is_proxy": False,
+                "is_tor": False,
+                "is_abuser": False,
+                "company": {"name": "AT&T Fiber", "type": "isp"},
+                "asn": {"asn": 7018, "org": "AT&T", "type": "isp"},
+                "location": {"country_code": "US", "city": "Dallas", "timezone": "America/Chicago"},
+            },
+            ipinfo_data={"country": "US", "city": "Dallas", "org": "AS7018 AT&T Services", "timezone": "America/Chicago"},
+            ipapi_com_data={"status": "success", "countryCode": "US", "city": "Dallas", "isp": "AT&T", "hosting": False, "proxy": False},
+        )
+        self.assertIsNotNone(good)
+        assert good is not None
+        self.assertEqual(good.grade, "A")
+        self.assertTrue(good.is_dual_isp)
+        self.assertEqual(good.trust_score, 100)
+        self.assertEqual(good.country_consensus, "3/3 US")
+        self.assertEqual(good.sources_checked, 3)
+        self.assertTrue(any("双 ISP" in b["item"] for b in good.breakdown))
+
+        # 2) 双源机房 + 地理定位冲突
+        bad = aggregate_ip_purity_sources(
+            ipapi_data={
+                "is_datacenter": True,
+                "is_vpn": False,
+                "is_proxy": True,
+                "is_tor": False,
+                "is_abuser": False,
+                "company": {"name": "Cloud", "type": "hosting"},
+                "asn": {"asn": 14061, "type": "hosting"},
+                "location": {"country_code": "US"},
+            },
+            ipinfo_data={"country": "GB"},
+            ipapi_com_data={"status": "success", "countryCode": "US", "hosting": True, "proxy": True},
+        )
+        assert bad is not None
+        self.assertEqual(bad.grade, "D")
+        self.assertLess(bad.trust_score or 100, 30)
+        self.assertIn("冲突", bad.country_consensus or "")
+
+    def test_sandboxie_wfp_ini_and_launch_wrapping(self) -> None:
+        from claude_iso.sandboxie import render_sandboxie_section, wrap_command_with_sandboxie
+        from claude_iso.utils import LauncherError
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            fake_start = tmp / "Start.exe"
+            fake_start.write_text("stub", encoding="utf-8")
+
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["global"]["sandboxie_bin"] = str(fake_start)
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            ini_txt = render_sandboxie_section(acc1, app_cfg.global_cfg, workspace_dir=tmp)
+            self.assertIn("[ClaudeIso_acc1]", ini_txt)
+            self.assertIn("NetworkEnableWFP=y", ini_txt)
+            self.assertIn("Port=17891;Protocol=TCP", ini_txt)
+            self.assertIn("Port=37891;Protocol=TCP", ini_txt)
+            self.assertIn("NetworkAccess=*,Block", ini_txt)
+            self.assertIn(r"ClosedFilePath=%APPDATA%\Claude", ini_txt)
+
+            spec = build_browser_spec(acc1, app_cfg.global_cfg, browser_kind="chrome", dry_run=True)
+            self.assertTrue(spec.sandbox_active)
+            self.assertEqual(spec.command[0], str(fake_start))
+            self.assertEqual(spec.command[1], "/box:ClaudeIso_acc1")
+            self.assertIn("--remote-debugging-port=37891", " ".join(spec.command))
+            self.assertNotIn("--enable-automation", " ".join(spec.command))
+
+            # 验证 wrap_command_with_sandboxie 以及强开 sandboxie 但缺失二进制时拒启动
+            wrapped = wrap_command_with_sandboxie(["claude.exe"], "Box1", fake_start)
+            self.assertEqual(wrapped, [str(fake_start), "/box:Box1", "claude.exe"])
+
+            raw["global"]["sandboxie_bin"] = str(tmp / "nonexistent-Start.exe")
+            raw["accounts"]["acc1"]["sandbox_mode"] = "sandboxie"
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            app_cfg2 = load_config(config_path=cfg_path, secrets_path=sec_path)
+            with self.assertRaises(LauncherError):
+                build_claude_desktop_spec(app_cfg2.get_account("acc1"), app_cfg2.global_cfg, dry_run=False)
+
+    def test_cdp_guard_ws_frame_and_no_runtime_enable(self) -> None:
+        from claude_iso.cdp_guard import _build_ws_client_frame, build_emulation_commands, normalize_cdp_locale
+
+        self.assertEqual(normalize_cdp_locale("en_US.UTF-8"), "en-US")
+        cmds = build_emulation_commands("America/New_York", "en_US.UTF-8", session_id="S1", base_id=10)
+        methods = [c["method"] for c in cmds]
+        self.assertEqual(methods, ["Emulation.setTimezoneOverride", "Emulation.setLocaleOverride"])
+        self.assertNotIn("Runtime.enable", json.dumps(cmds))
+        self.assertEqual(cmds[0]["params"]["timezoneId"], "America/New_York")
+        self.assertEqual(cmds[1]["params"]["locale"], "en-US")
+        self.assertEqual(cmds[0]["sessionId"], "S1")
+
+        # 验证 RFC 6455 客户端掩码帧格式（FIN=1, opcode=1, MASK=1）
+        msg = '{"id":1}'
+        frame = _build_ws_client_frame(msg)
+        self.assertEqual(frame[0], 0x81)
+        self.assertEqual(frame[1], 0x80 | len(msg))
+        mask_key = frame[2:6]
+        unmasked = bytes(frame[6 + i] ^ mask_key[i % 4] for i in range(len(msg)))
+        self.assertEqual(unmasked.decode("utf-8"), msg)
+
+    def test_kill_switch_on_critical_leak_and_ip_drift(self) -> None:
+        from claude_iso.monitor import AccountAudit, LeakFinding, enforce_kill_switch
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            # 1) CRITICAL_LEAK 触发 stop_mihomo 清理状态并写入 kill_events
+            store.set_mihomo("acc1", {"pid": 999999, "port": 17891})
+            audit1 = AccountAudit(
+                account_id="acc1",
+                display_name="Acc1",
+                enabled=True,
+                timezone="America/Los_Angeles",
+                language="en-US",
+                mihomo_port=17891,
+                mihomo_running=True,
+                mihomo_pid=999999,
+                expected_ip="203.0.113.11",
+                last_check=None,
+                tcp_leaks=[
+                    LeakFinding(
+                        account_id="acc1",
+                        severity="CRITICAL",
+                        category="PUBLIC_TCP_DIRECT",
+                        pid=888888,
+                        process_name="chrome.exe",
+                        proto="TCP",
+                        local_addr="192.168.1.5:50000",
+                        remote_addr="1.2.3.4:443",
+                        state="ESTABLISHED",
+                        reason="direct leak",
+                    )
+                ],
+            )
+            ev1 = enforce_kill_switch(acc1, audit1, app_cfg.global_cfg, store)
+            self.assertIsNotNone(ev1)
+            assert ev1 is not None
+            self.assertEqual(ev1.trigger, "CRITICAL_LEAK")
+            self.assertEqual(ev1.action, "stop_mihomo")
+            st1 = store.load("acc1")
+            self.assertIsNone(st1["mihomo"])
+            self.assertEqual(len(st1["kill_events"]), 1)
+
+            # 2) IP_DRIFT 触发熔断
+            audit2 = AccountAudit(
+                account_id="acc1",
+                display_name="Acc1",
+                enabled=True,
+                timezone="America/Los_Angeles",
+                language="en-US",
+                mihomo_port=17891,
+                mihomo_running=True,
+                mihomo_pid=999999,
+                expected_ip="203.0.113.11",
+                last_check={"ok": False, "actual_ip": "198.51.100.250"},
+            )
+            ev2 = enforce_kill_switch(acc1, audit2, app_cfg.global_cfg, store)
+            self.assertIsNotNone(ev2)
+            assert ev2 is not None
+            self.assertEqual(ev2.trigger, "IP_DRIFT")
+            self.assertIn("198.51.100.250", ev2.detail)
+
+    def test_profile_archive_reset_and_restore(self) -> None:
+        from claude_iso.profile_ops import (
+            archive_and_reset_account_profile,
+            list_profile_archives,
+            restore_profile_archive,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            prof_file = app_cfg.global_cfg.runtime_dir / "profiles" / "acc1" / "chrome" / "Default" / "Cookies"
+            prof_file.parent.mkdir(parents=True, exist_ok=True)
+            prof_file.write_text("session-cookie-data", encoding="utf-8")
+
+            res = archive_and_reset_account_profile(acc1, app_cfg.global_cfg, store, wipe_sandbox=False)
+            self.assertEqual(res["files_archived"], 1)
+            self.assertIsNotNone(res["archive_path"])
+            self.assertFalse(prof_file.exists())
+
+            archives = list_profile_archives("acc1", app_cfg.global_cfg)
+            self.assertEqual(len(archives), 1)
+
+            restored = restore_profile_archive(acc1, app_cfg.global_cfg, store, archives[0]["name"])
+            self.assertEqual(restored["restored_files"], 1)
+            self.assertEqual(prof_file.read_text(encoding="utf-8"), "session-cookie-data")
+
+    def test_v10_gui_bridge_smoke(self) -> None:
+        import os
+
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        from claude_iso.gui import DesktopBridge
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            bridge = DesktopBridge(
+                parent_window=None,
+                config_path=cfg_path,
+                secrets_path=sec_path,
+                auto_monitor=False,
+            )
+            boot = json.loads(bridge.getBootstrapState())
+            self.assertEqual(boot["version"], "1.1.0")
+            self.assertIn("sandboxie", boot["detected"])
+            self.assertIn("clash_verge", boot["detected"])
+            self.assertIn("local_proxy", boot["detected"])
+            self.assertEqual(boot["accounts"][0]["cdp_port"], 37891)
+
+            ini_preview = bridge.previewSandboxieIni("acc1")
+            self.assertIn("[ClaudeIso_acc1]", ini_preview)
+            self.assertIn("NetworkEnableWFP=y", ini_preview)
+
+            cv_res = json.loads(bridge.listClashVergeNodes())
+            self.assertTrue(cv_res["ok"])
+
+            # v1.1 体验增强桥接测试：代理串解析与一键对齐时区
+            parsed_res = json.loads(bridge.parseProxyString("proxy.example.com:12321:myuser:mypass_country-us"))
+            self.assertTrue(parsed_res["ok"])
+            self.assertEqual(parsed_res["parsed"]["server"], "proxy.example.com")
+            self.assertEqual(parsed_res["parsed"]["port"], 12321)
+            self.assertEqual(parsed_res["parsed"]["username"], "myuser")
+            self.assertEqual(parsed_res["parsed"]["password"], "mypass_country-us")
+
+            align_res = json.loads(bridge.alignAccountTimezone("acc1", "America/New_York"))
+            self.assertTrue(align_res["ok"])
+            boot2 = json.loads(bridge.getBootstrapState())
+            self.assertEqual(boot2["accounts"][0]["timezone"], "America/New_York")
+
+            bridge.shutdown()
+            app.processEvents()
+
+
+class V11UxUpgradeTests(unittest.TestCase):
+    def test_parse_proxy_string_formats(self) -> None:
+        from claude_iso.config_editor import parse_proxy_string
+
+        p1 = parse_proxy_string("socks5://alice:p%40ss@198.51.100.10:1080")
+        self.assertEqual(p1["type"], "socks5")
+        self.assertEqual(p1["server"], "198.51.100.10")
+        self.assertEqual(p1["port"], 1080)
+        self.assertEqual(p1["username"], "alice")
+        self.assertEqual(p1["password"], "p@ss")
+
+        p2 = parse_proxy_string("https://u1:pw1@proxy.example.com:8443")
+        self.assertEqual(p2["type"], "http")
+        self.assertTrue(p2["tls"])
+
+        p3 = parse_proxy_string("u2:pw2@203.0.113.5:9090")
+        self.assertEqual(p3["server"], "203.0.113.5")
+        self.assertEqual(p3["port"], 9090)
+        self.assertEqual(p3["username"], "u2")
+
+        p4 = parse_proxy_string("proxy.example.com:12321:userA:pass:with:colon")
+        self.assertEqual(p4["server"], "proxy.example.com")
+        self.assertEqual(p4["port"], 12321)
+        self.assertEqual(p4["username"], "userA")
+        self.assertEqual(p4["password"], "pass:with:colon")
+
+    def test_timezone_status_noise_reduction_and_accent_border(self) -> None:
+        from claude_iso.sandboxie import render_sandboxie_section
+        from claude_iso.verifier import check_timezone_status
+
+        with patch("claude_iso.verifier.get_windows_timezone_iana", return_value=("China Standard Time", "Asia/Shanghai")):
+            # 已开 CDP 且 IP 地理时区与账号一致 -> 降级为 info（不弹大黄条）
+            st_ok = check_timezone_status("America/Los_Angeles", geo_timezone="America/Los_Angeles", cdp_override_enabled=True)
+            self.assertEqual(st_ok["level"], "info")
+            self.assertFalse(st_ok["geo_mismatch"])
+
+            # IP 地理时区与账号配置不一致 -> warn + 可一键对齐
+            st_bad = check_timezone_status("America/Los_Angeles", geo_timezone="America/New_York", cdp_override_enabled=True)
+            self.assertEqual(st_bad["level"], "warn")
+            self.assertTrue(st_bad["geo_mismatch"])
+            self.assertEqual(st_bad["geo_timezone"], "America/New_York")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc1"]["accent_color"] = "#60A5FA"
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            ini_txt = render_sandboxie_section(app_cfg.get_account("acc1"), app_cfg.global_cfg)
+            self.assertIn("BorderColor=#60A5FA,ttl", ini_txt)
+
+
+if __name__ == "__main__":
+    unittest.main()

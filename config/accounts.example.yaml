@@ -1,0 +1,217 @@
+# Windows 本地多账号 Claude 隔离启动器配置模板
+# 用法：运行 `python claude-iso.py init` 生成本地 config/accounts.yaml 与 config/secrets.env
+# 注意：真实密码、UUID、代理账号严禁明文写入此文件，必须使用 ${ENV_VAR} 引用 config/secrets.env。
+
+global:
+  # Mihomo 可执行文件路径；支持 "auto"（优先查找 ./bin/mihomo.exe 与 PATH）或显式路径
+  mihomo_bin: "[TARGET_PATH]/mihomo.exe"
+  # 浏览器路径支持 "auto" 自动探测本机安装路径，也可显式覆盖
+  chrome_bin: "auto"
+  edge_bin: "auto"
+  # Windows 原生 Claude Desktop 路径（支持 "auto" 或显式路径）
+  claude_desktop_bin: "[TARGET_PATH]/AnthropicClaude/claude.exe"
+
+  # 运行时目录（存放各账号隔离 Profile、生成的 Mihomo 配置、状态与日志；已被 .gitignore 忽略）
+  runtime_dir: "runtime"
+
+  # 启动前出口 IP 校验接口（优先校验 claude.ai 实际看到的 Cloudflare Trace 出口 IP）
+  trace_urls:
+    - "https://claude.ai/cdn-cgi/trace"
+    - "https://www.cloudflare.com/cdn-cgi/trace"
+    - "https://1.1.1.1/cdn-cgi/trace"
+  trace_timeout_sec: 12
+
+  # 全局默认开启严格出口 IP 锁死：实际出口 IP != expected_exit_ip 时拒绝启动
+  strict_ip_lock: true
+  # 开启出口 IP 多源交叉纯净度与地理时区体检（严格走账号代理请求）
+  enable_ip_purity_check: true
+  multi_source_purity: true
+  ip_purity_url: "https://api.ipapi.is/?q={ip}"
+  # 如需更强防封，可开启此项：检测到机房 IP 时同样拒绝启动
+  block_datacenter_ip: false
+
+  # Sandboxie-Plus WFP 内核级硬隔离路径（填 auto 自动探测）
+  sandboxie_bin: "auto"
+  sandboxie_ini_path: "auto"
+
+  # 主动 Kill Switch 熔断保护与后台 IP 漂移看门狗
+  kill_switch_enabled: true
+  kill_switch_action: "stop_mihomo"   # alert_only / stop_mihomo / kill_all
+  ip_watchdog_interval_sec: 30
+
+  # 浏览器代理协议："socks5"（配合 --host-resolver-rules 防本地 DNS 泄露）或 "http"
+  browser_proxy_scheme: "socks5"
+
+  # Claude Code Docker 镜像名（可通过 `python claude-iso.py build-docker` 构建）
+  docker_image: "claude-iso-code:latest"
+  # 容器内将 DNS 指向 127.0.0.1，避免绕过代理直连 UDP/53（host.docker.internal 经 /etc/hosts 解析不受影响）
+  docker_block_direct_dns: true
+
+  # Mihomo 引导解析中转节点域名所用的 DNS（仅用于解析 relay.server 自身，目标域名直接远端解析）
+  bootstrap_dns:
+    - "223.5.5.5"
+    - "119.29.29.29"
+
+accounts:
+  acc1:
+    display_name: "US-West 主账号"
+    enabled: true
+    # 独立 Mihomo 监听端口（mixed-port 同时支持 HTTP 与 SOCKS5）与独立控制端口
+    mihomo_port: 17891
+    controller_port: 27891
+    # 仅原生应用 / Docker Desktop / WSL2 mirrored 模式保持 127.0.0.1；
+    # 若使用 WSL2 NAT 模式，可设 allow_wsl_lan: true（仅允许 127.0.0.0/8 与 RFC1918 内网访问）
+    allow_wsl_lan: false
+    ipv6: false
+
+    # 锁死预期静态住宅出口 IP（变化时拒绝启动）
+    expected_exit_ip: "203.0.113.11"
+    expected_country: "US"
+    strict_ip_lock: true
+
+    # 独立时区与语言环境（Chrome/Edge 默认通过 CDP 引擎级覆写，不注入 JS 扩展）
+    timezone: "America/Los_Angeles"
+    language: "en-US"
+    locale: "en_US.UTF-8"
+    cdp_timezone_override: true
+    cdp_port: 37891
+    # 隔离模式：auto（检测到 Sandboxie-Plus 自动启用 WFP 硬隔离）/ sandboxie（强制）/ process（纯进程隔离）
+    sandbox_mode: "auto"
+    sandbox_name: "ClaudeIso_acc1"
+    kill_switch_enabled: true
+    # 中转故障转移策略：fallback（按顺序主备切换）/ url-test（按延迟择优）
+    relay_strategy: "fallback"
+
+    # 第一跳：中转节点（透传标准 Mihomo outbound 字段，支持 ss/vmess/vless/trojan/hysteria2/socks5/http）
+    relay:
+      type: "ss"
+      server: "${ACC1_RELAY_SERVER}"
+      port: 443
+      cipher: "aes-256-gcm"
+      password: "${ACC1_RELAY_PASSWORD}"
+      udp: true
+
+    # 第二跳：静态住宅出口（通过 Mihomo dialer-proxy 自动链式经过 relay）
+    exit:
+      type: "socks5"   # 支持 socks5 或 http
+      server: "${ACC1_EXIT_SERVER}"
+      port: 1080
+      username: "${ACC1_EXIT_USER}"
+      password: "${ACC1_EXIT_PASS}"
+      udp: true
+      tls: false
+
+    browser:
+      default: "chrome"   # chrome 或 edge
+      start_url: "https://claude.ai"
+      extra_args: []
+
+    claude_desktop:
+      isolate_appdata: true
+      extra_args: []
+
+    claude_code:
+      backend: "docker"   # docker 或 wsl
+      workspace_dir: "[TARGET_PATH]/workspace-acc1"
+      wsl_distro: "claude-acc1"
+      wsl_network_mode: "auto"  # auto / mirrored / nat
+      wsl_workdir: "~"
+
+  acc2:
+    display_name: "US-East 备用账号"
+    enabled: true
+    mihomo_port: 17892
+    controller_port: 27892
+    allow_wsl_lan: true
+    ipv6: false
+
+    expected_exit_ip: "203.0.113.22"
+    expected_country: "US"
+    strict_ip_lock: true
+
+    timezone: "America/New_York"
+    language: "en-US"
+    locale: "en_US.UTF-8"
+
+    relay:
+      type: "trojan"
+      server: "${ACC2_RELAY_SERVER}"
+      port: 443
+      password: "${ACC2_RELAY_PASSWORD}"
+      sni: "${ACC2_RELAY_SNI}"
+      udp: true
+
+    exit:
+      type: "http"
+      server: "${ACC2_EXIT_SERVER}"
+      port: 8080
+      username: "${ACC2_EXIT_USER}"
+      password: "${ACC2_EXIT_PASS}"
+      tls: false
+
+    browser:
+      default: "edge"
+      start_url: "https://claude.ai"
+      extra_args: []
+
+    claude_desktop:
+      isolate_appdata: true
+      extra_args: []
+
+    claude_code:
+      backend: "wsl"
+      workspace_dir: "[TARGET_PATH]/workspace-acc2"
+      wsl_distro: "claude-acc2"
+      wsl_network_mode: "auto"
+      wsl_workdir: "~"
+
+  acc3:
+    display_name: "UK-London 账号"
+    enabled: false
+    mihomo_port: 17893
+    controller_port: 27893
+    allow_wsl_lan: false
+    ipv6: false
+
+    expected_exit_ip: "203.0.113.33"
+    expected_country: "GB"
+    strict_ip_lock: true
+
+    timezone: "Europe/London"
+    language: "en-GB"
+    locale: "en_GB.UTF-8"
+
+    relay:
+      type: "vless"
+      server: "${ACC3_RELAY_SERVER}"
+      port: 443
+      uuid: "${ACC3_RELAY_UUID}"
+      network: "ws"
+      tls: true
+      servername: "${ACC3_RELAY_SNI}"
+      udp: true
+
+    exit:
+      type: "socks5"
+      server: "${ACC3_EXIT_SERVER}"
+      port: 1080
+      username: "${ACC3_EXIT_USER}"
+      password: "${ACC3_EXIT_PASS}"
+      udp: true
+      tls: false
+
+    browser:
+      default: "chrome"
+      start_url: "https://claude.ai"
+      extra_args: []
+
+    claude_desktop:
+      isolate_appdata: true
+      extra_args: []
+
+    claude_code:
+      backend: "docker"
+      workspace_dir: "[TARGET_PATH]/workspace-acc3"
+      wsl_distro: "claude-acc3"
+      wsl_network_mode: "auto"
+      wsl_workdir: "~"
