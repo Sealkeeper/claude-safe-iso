@@ -6,11 +6,12 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
 import yaml
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWebChannel import QWebChannel
@@ -123,23 +124,55 @@ def create_app_icon() -> QIcon:
     return QIcon(pix)
 
 
-class TaskWorker(QThread):
-    """通用后台线程，避免代理启动、IP 体检与 Netstat 巡检阻塞界面。"""
+class TaskWorker(QObject):
+    """通用后台线程（daemon Thread + Qt 队列信号），避免阻塞 UI 且彻底杜绝退出期 QThread 销毁崩溃。"""
 
     succeeded = Signal(object)
     failed = Signal(str)
+    finished = Signal()
 
     def __init__(self, fn: Callable[[], Any], parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._fn = fn
+        self._thread: threading.Thread | None = None
+        self._cancelled = False
 
-    def run(self) -> None:
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def isRunning(self) -> bool:  # noqa: N802
+        return self._thread is not None and self._thread.is_alive()
+
+    def cancel(self) -> None:
+        self._cancelled = True
+
+    def wait(self, timeout_ms: int = 1000) -> bool:
+        if self._thread is None or not self._thread.is_alive():
+            return True
+        self._thread.join(timeout=max(0.0, timeout_ms / 1000.0))
+        return not self._thread.is_alive()
+
+    def _run(self) -> None:
         try:
             result = self._fn()
         except Exception as exc:  # noqa: BLE001
-            self.failed.emit(str(exc))
-            return
-        self.succeeded.emit(result)
+            if not self._cancelled:
+                try:
+                    self.failed.emit(str(exc))
+                except RuntimeError:
+                    pass
+        else:
+            if not self._cancelled:
+                try:
+                    self.succeeded.emit(result)
+                except RuntimeError:
+                    pass
+        finally:
+            try:
+                self.finished.emit()
+            except RuntimeError:
+                pass
 
 
 def _audit_to_dict(audit: AccountAudit) -> dict[str, Any]:
@@ -714,8 +747,9 @@ class DesktopBridge(QObject):
         import urllib.request
 
         st = self.state_store.load(eff_acc.account_id)
-        secret = str((st.get("mihomo") or {}).get("secret") or "")
-        ctrl_port = int((st.get("mihomo") or {}).get("controller_port") or eff_acc.controller_port)
+        m_info = st.get("mihomo") or {}
+        secret = str(m_info.get("controller_secret") or m_info.get("secret") or "")
+        ctrl_port = int(m_info.get("controller_port") or eff_acc.controller_port)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def _probe_node(proxy_name: str) -> tuple[int | None, int | None]:
@@ -1133,11 +1167,12 @@ class DesktopBridge(QObject):
             def _done_set_tz(res: dict[str, Any]) -> None:
                 self._push_state()
                 if res.get("ok"):
-                    msg = f"Windows 本机时区已切换为：{res.get('current_win_tz')} ({res.get('current_iana') or '-'})"
+                    iana_txt = res.get("current_iana") or res.get("current_win_tz") or win_tz_id
+                    msg = f"已切换为 {iana_txt}，可看桌面右下角时间确认"
                     self._emit_log("PASS", msg)
                     _finish(True, msg, detail=res)
                 else:
-                    msg = f"系统时区尚未变更为 {win_tz_id}（当前仍为 {res.get('current_win_tz') or '未知'}），请确认已允许 UAC 或在系统设置中手动修改。"
+                    msg = "系统时区尚未变更，请确认在管理员弹窗中点击了「是」。"
                     self._emit_log("WARN", msg)
                     _finish(False, msg, detail=res)
 
@@ -1581,8 +1616,9 @@ class DesktopBridge(QObject):
         for acc_id in list(self.app_cfg.accounts.keys()):
             stop_cdp_timezone_guard(acc_id)
         for worker in list(self._workers):
+            worker.cancel()
             if worker.isRunning():
-                worker.wait(1500)
+                worker.wait(400)
 
 
 class _DesktopWebPage(QWebEnginePage):

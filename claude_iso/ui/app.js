@@ -390,22 +390,7 @@
       $("metricExitSub").title = friendly;
     }
 
-    // 指标 2：纯净度（已合并到「网页独立窗 · 检测 IP 与防漏」，保留容错防御）
-    const purity = chk?.purity || null;
-    if ($("metricPurity")) {
-      const hasBreakdown = Boolean(purity && Array.isArray(purity.breakdown) && purity.breakdown.length > 0);
-      $("btnPurityDetail")?.classList.toggle("hidden", !hasBreakdown);
-      if (purity && purity.trust_score != null) {
-        const sc = Number(purity.trust_score);
-        const grade = purity.grade || (sc >= 85 ? "A" : sc >= 70 ? "B" : sc >= 50 ? "C" : "D");
-        $("metricPurity").innerHTML = `<span class="grade-badge grade-${esc(grade)}">${esc(grade)}</span>${sc} 分 · ${esc(purity.ip_type || "未知")}`;
-        $("metricPurity").style.color = sc >= 75 ? "var(--ok)" : sc >= 50 ? "var(--warn)" : "var(--bad)";
-        if ($("metricPurityBar")) $("metricPurityBar").style.width = `${Math.max(0, Math.min(100, sc))}%`;
-        if ($("metricPuritySub")) $("metricPuritySub").textContent = purity.org || "-";
-      }
-    }
-
-    // 指标 3：Claude 访问
+    // 指标 2：Claude 访问
     const svcs = chk?.services || {};
     const svcKeys = Object.keys(svcs);
     if (svcKeys.length > 0) {
@@ -507,15 +492,34 @@
       dkBanner.classList.remove("hidden");
       if (hostTz.ok) {
         dkBanner.className = "desktop-tz-banner ok";
-        const restoreBtn = hostTz.is_host_china
-          ? ""
-          : `<button type="button" class="btn btn-subtle btn-sm" id="btnRestoreBeijingTz">恢复北京</button>`;
+        const desktopRunning = desktopProcs > 0;
+        const restoreBtn =
+          hostTz.is_host_china || desktopRunning
+            ? ""
+            : `<button type="button" class="btn btn-subtle btn-sm" id="btnRestoreBeijingTz">恢复北京</button>`;
+        const statusTxt = desktopRunning
+          ? `✓ 系统时区已对齐 <strong class="mono">${esc(hostTz.target_iana)}</strong> · 运行保护中`
+          : `✓ 系统时区已对齐 <strong class="mono">${esc(hostTz.target_iana)}</strong>`;
         dkBanner.innerHTML = `
-          <span title="本机系统时区已对齐 ${esc(hostTz.target_iana)}">✓ 系统时区已对齐 <strong class="mono">${esc(hostTz.target_iana)}</strong></span>
+          <span title="本机系统时区已对齐 ${esc(hostTz.target_iana)}">${statusTxt}</span>
           ${restoreBtn}
         `;
         $("btnRestoreBeijingTz")?.addEventListener("click", () => {
-          callBridgeAction("set_windows_tz", { win_tz_id: "China Standard Time" });
+          openModal(
+            "确认恢复为北京时间？",
+            `<p style="margin:0;color:var(--text-secondary)">将把 Windows 本机时区切回 <strong style="color:#fff">Asia/Shanghai（北京时间）</strong>。请确认已关闭 Claude Desktop，避免运行期间发生时区突变。</p>`,
+            [
+              { label: "取消", cls: "btn-subtle", onClick: closeModal },
+              {
+                label: "确认恢复北京",
+                cls: "btn-primary",
+                onClick: () => {
+                  closeModal();
+                  callBridgeAction("set_windows_tz", { win_tz_id: "China Standard Time" });
+                },
+              },
+            ]
+          );
         });
       } else {
         const curShort = (hostTz.current_iana || hostTz.current_win_tz || "未知").split("/").pop();
@@ -1012,9 +1016,8 @@
     if (targetWin) {
       buttons.push({
         label: "一键切换时区",
-        cls: "btn-secondary",
+        cls: "btn-primary",
         onClick: () => {
-          showToast("请在系统确认弹窗点「是」，切完看桌面右下角时间…", "info");
           callBridgeAction("set_windows_tz", { win_tz_id: targetWin });
         },
       });
@@ -1029,26 +1032,24 @@
           });
         },
       });
+      buttons.push({
+        label: "重新检测",
+        cls: "btn-primary",
+        onClick: () => {
+          const accId = info.account_id || state.currentAccountId;
+          state.bridge?.checkDesktopTimezone(accId, (resStr) => {
+            const chk = JSON.parse(resStr);
+            if (chk.ok) {
+              closeModal();
+              showToast(`时区已对齐 (${chk.target_iana})`, "ok");
+            } else {
+              showToast(`仍未对齐：当前为 ${chk.current_iana || chk.current_win_tz || "未知"}`, "bad");
+              openDesktopTzGateModal({ ...info, ...chk, target: launchTarget });
+            }
+          });
+        },
+      });
     }
-
-    buttons.push({
-      label: "重新检测并启动",
-      cls: "btn-primary",
-      onClick: () => {
-        const accId = info.account_id || state.currentAccountId;
-        state.bridge?.checkDesktopTimezone(accId, (resStr) => {
-          const chk = JSON.parse(resStr);
-          if (chk.ok) {
-            closeModal();
-            showToast(`时区校验通过 (${chk.target_iana})，正在启动…`, "ok");
-            callBridgeAction("launch", { target: launchTarget });
-          } else {
-            showToast(`仍未对齐：当前为 ${chk.current_iana || chk.current_win_tz || "未知"}`, "bad");
-            openDesktopTzGateModal({ ...info, ...chk, target: launchTarget });
-          }
-        });
-      },
-    });
 
     openModal("启动前需对齐本机时区", bodyHtml, buttons);
   }
@@ -1084,6 +1085,62 @@
     if (!state.bridge) return;
     setBusy(1);
     state.bridge.runAction(JSON.stringify({ action, account_id: state.currentAccountId, ...params }));
+  }
+
+  function buildAccountSavePayload() {
+    const curAcc = getCurrentAccount();
+    return {
+      account_id: $("f_acc_id").value.trim(),
+      profile: {
+        display_name: $("f_display_name").value.trim(),
+        enabled: $("f_enabled").checked,
+        accent_color: state.selectedAccent,
+        mihomo_port: Number($("f_mihomo_port").value),
+        controller_port: Number($("f_controller_port").value),
+        cdp_port: Number($("f_cdp_port").value),
+        sandbox_mode: $("f_sandbox_mode").value,
+        expected_exit_ip: $("f_expected_ip").value.trim() || "203.0.113.100",
+        expected_country: $("f_expected_country").value.trim(),
+        strict_ip_lock: $("f_strict_ip").checked,
+        block_datacenter_ip: $("f_block_dc").checked,
+        kill_switch_enabled: $("f_kill_switch").checked,
+        cdp_timezone_override: $("f_cdp_tz").checked,
+        timezone: $("f_timezone").value.trim(),
+        language: $("f_language").value,
+        locale: $("f_locale").value.trim(),
+        allow_wsl_lan: Boolean(curAcc?.allow_wsl_lan ?? false),
+        ipv6: false,
+        use_relay: $("f_use_relay").checked,
+        relay_strategy: $("f_relay_strategy").value,
+        relay_type: $("f_relay_type").value,
+        relay_port: Number($("f_relay_port").value),
+        relay_cipher: $("f_relay_cipher").value.trim(),
+        relay_network: $("f_relay_network").value.trim(),
+        relay_udp: $("f_relay_udp").checked,
+        relay_tls: $("f_relay_tls").checked,
+        exit_type: $("f_exit_type").value,
+        exit_port: Number($("f_exit_port").value),
+        exit_udp: $("f_exit_udp").checked,
+        exit_tls: $("f_exit_tls").checked,
+        browser_default: state.webappBrowser || curAcc?.browser?.default || "chrome",
+        browser_start_url: $("f_start_url").value.trim(),
+        isolate_appdata: $("f_isolate_appdata").checked,
+        code_backend: curAcc?.claude_code?.backend || "native",
+        workspace_dir: curAcc?.claude_code?.workspace_dir || "[TARGET_PATH]",
+        wsl_distro: curAcc?.claude_code?.wsl_distro || `claude-${$("f_acc_id").value.trim()}`,
+        wsl_network_mode: curAcc?.claude_code?.wsl_network_mode || "auto",
+      },
+      secrets: {
+        relay_server: $("f_relay_server").value,
+        relay_username: $("f_relay_username").value,
+        relay_password: $("f_relay_password").value,
+        relay_uuid: $("f_relay_uuid").value,
+        relay_sni: $("f_relay_sni").value,
+        exit_server: $("f_exit_server").value,
+        exit_user: $("f_exit_user").value,
+        exit_pass: $("f_exit_pass").value,
+      },
+    };
   }
 
   function bindEvents() {
@@ -1150,9 +1207,6 @@
       btn.addEventListener("click", () => callBridgeAction("launch", { target: btn.dataset.launch }));
     });
     $("btnOpenObservatory")?.addEventListener("click", () =>
-      callBridgeAction("open_egress_observatory", { browser_kind: state.webappBrowser || "chrome" })
-    );
-    $("btnShieldSelfTest")?.addEventListener("click", () =>
       callBridgeAction("open_egress_observatory", { browser_kind: state.webappBrowser || "chrome" })
     );
     $("btnStopAccount").addEventListener("click", () => callBridgeAction("stop_account"));
@@ -1483,62 +1537,6 @@
       });
     });
     // 保存账号（支持「仅保存」或「保存并自动试连锁定出口 IP 与地理时区」）
-    const buildAccountSavePayload = () => {
-      const curAcc = getCurrentAccount();
-      return {
-        account_id: $("f_acc_id").value.trim(),
-        profile: {
-          display_name: $("f_display_name").value.trim(),
-          enabled: $("f_enabled").checked,
-          accent_color: state.selectedAccent,
-          mihomo_port: Number($("f_mihomo_port").value),
-          controller_port: Number($("f_controller_port").value),
-          cdp_port: Number($("f_cdp_port").value),
-          sandbox_mode: $("f_sandbox_mode").value,
-          expected_exit_ip: $("f_expected_ip").value.trim() || "203.0.113.100",
-          expected_country: $("f_expected_country").value.trim(),
-          strict_ip_lock: $("f_strict_ip").checked,
-          block_datacenter_ip: $("f_block_dc").checked,
-          kill_switch_enabled: $("f_kill_switch").checked,
-          cdp_timezone_override: $("f_cdp_tz").checked,
-          timezone: $("f_timezone").value.trim(),
-          language: $("f_language").value,
-          locale: $("f_locale").value.trim(),
-          allow_wsl_lan: Boolean(curAcc?.allow_wsl_lan ?? false),
-          ipv6: false,
-          use_relay: $("f_use_relay").checked,
-          relay_strategy: $("f_relay_strategy").value,
-          relay_type: $("f_relay_type").value,
-          relay_port: Number($("f_relay_port").value),
-          relay_cipher: $("f_relay_cipher").value.trim(),
-          relay_network: $("f_relay_network").value.trim(),
-          relay_udp: $("f_relay_udp").checked,
-          relay_tls: $("f_relay_tls").checked,
-          exit_type: $("f_exit_type").value,
-          exit_port: Number($("f_exit_port").value),
-          exit_udp: $("f_exit_udp").checked,
-          exit_tls: $("f_exit_tls").checked,
-          browser_default: state.webappBrowser || curAcc?.browser?.default || "chrome",
-          browser_start_url: $("f_start_url").value.trim(),
-          isolate_appdata: $("f_isolate_appdata").checked,
-          code_backend: curAcc?.claude_code?.backend || "native",
-          workspace_dir: curAcc?.claude_code?.workspace_dir || "[TARGET_PATH]",
-          wsl_distro: curAcc?.claude_code?.wsl_distro || `claude-${$("f_acc_id").value.trim()}`,
-          wsl_network_mode: curAcc?.claude_code?.wsl_network_mode || "auto",
-        },
-        secrets: {
-          relay_server: $("f_relay_server").value,
-          relay_username: $("f_relay_username").value,
-          relay_password: $("f_relay_password").value,
-          relay_uuid: $("f_relay_uuid").value,
-          relay_sni: $("f_relay_sni").value,
-          exit_server: $("f_exit_server").value,
-          exit_user: $("f_exit_user").value,
-          exit_pass: $("f_exit_pass").value,
-        },
-      };
-    };
-
     $("btnCfgSave").addEventListener("click", () => {
       const payload = buildAccountSavePayload();
       state.forceNextFormRefresh = true;
@@ -1748,7 +1746,6 @@
             const chk = JSON.parse(chkStr);
             if (chk.ok) {
               closeModal();
-              showToast(`本机时区已对齐为 ${chk.target_iana}，现在点击启动即可放行`, "ok");
             } else {
               openDesktopTzGateModal({ ...gate, ...chk });
             }

@@ -268,8 +268,89 @@ def collect_netstat_connections() -> list[NetConnection]:
     return parse_netstat_output(res.stdout)
 
 
+_CMDLINE_TARGET_HINTS = (
+    "mihomo",
+    "chrome",
+    "msedge",
+    "claude",
+    "node",
+    "python",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "start",
+    "sandbox",
+    "docker",
+    "wsl",
+    "electron",
+)
+
+
+def _snapshot_processes_win32_fast() -> dict[int, ProcInfo] | None:
+    """Windows 原生 Toolhelp32 极速枚举全部进程 (~25ms)，仅对受管目标进程按需取 cmdline。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        TH32CS_SNAPPROCESS = 0x00000002  # noqa: N806
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap in (0, -1, ctypes.c_void_p(-1).value):
+            return None
+        procs: dict[int, ProcInfo] = {}
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    pid = int(pe.th32ProcessID)
+                    ppid = int(pe.th32ParentProcessID)
+                    name = str(pe.szExeFile or "")
+                    cmdline = ""
+                    if psutil is not None:
+                        low = name.lower()
+                        if any(tok in low for tok in _CMDLINE_TARGET_HINTS):
+                            try:
+                                cmd_list = psutil.Process(pid).cmdline()
+                                if isinstance(cmd_list, list):
+                                    cmdline = " ".join(str(x) for x in cmd_list)
+                                elif cmd_list:
+                                    cmdline = str(cmd_list)
+                            except Exception:
+                                pass
+                    procs[pid] = ProcInfo(pid=pid, ppid=ppid, name=name, cmdline=cmdline)
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+        return procs
+    except Exception:
+        return None
+
+
 def snapshot_processes() -> dict[int, ProcInfo]:
-    """获取当前系统进程快照（优先 psutil，降级使用 PowerShell Win32_Process）。"""
+    """获取当前系统进程快照（Windows 优先 Win32 Toolhelp32 + 按需 cmdline，避免 psutil 首次 9s 阻塞）。"""
+    fast = _snapshot_processes_win32_fast()
+    if fast is not None:
+        return fast
+
     procs: dict[int, ProcInfo] = {}
     if psutil is not None:
         for proc in psutil.process_iter(["pid", "ppid", "name", "cmdline"]):
@@ -370,22 +451,34 @@ def discover_account_pids(
     return mihomo_pids, app_pids
 
 
+_RELAY_DNS_CACHE: dict[str, tuple[float, set[str]]] = {}
+_RELAY_DNS_TTL_SEC = 120.0
+
+
 def _resolve_relay_ips(relay_server: str) -> set[str]:
     ips: set[str] = set()
     host = relay_server.strip()
-    if not host or "${" in host:
+    if not host or "${" in host or "CHANGE_ME_" in host:
         return ips
     try:
         ips.add(str(ipaddress.ip_address(host)))
         return ips
     except ValueError:
         pass
+    low = host.lower()
+    if low.endswith((".example", ".example.com", ".invalid", ".localhost")):
+        return ips
+    now = time.monotonic()
+    cached = _RELAY_DNS_CACHE.get(low)
+    if cached is not None and (now - cached[0]) < _RELAY_DNS_TTL_SEC:
+        return set(cached[1])
     try:
         for family, _, _, _, sockaddr in socket.getaddrinfo(host, None):
             if family in (socket.AF_INET, socket.AF_INET6):
                 ips.add(sockaddr[0])
     except OSError:
         pass
+    _RELAY_DNS_CACHE[low] = (now, set(ips))
     return ips
 
 
@@ -469,6 +562,8 @@ def audit_account_connections(
 
     if relay_ips_override is not None:
         relay_ips = relay_ips_override
+    elif not mihomo_pids:
+        relay_ips = set()
     elif account.use_relay:
         relay_ips = set(_resolve_relay_ips(str(account.relay.get("server", ""))))
         for fb in account.relay_fallbacks:

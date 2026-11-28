@@ -1066,8 +1066,10 @@ class V10UpgradeTests(unittest.TestCase):
                 secrets_path=sec_path,
                 auto_monitor=False,
             )
+            from claude_iso import __version__ as pkg_version
+
             boot = json.loads(bridge.getBootstrapState())
-            self.assertEqual(boot["version"], "1.2.0")
+            self.assertEqual(boot["version"], pkg_version)
             self.assertIn("sandboxie", boot["detected"])
             self.assertIn("clash_verge", boot["detected"])
             self.assertIn("local_proxy", boot["detected"])

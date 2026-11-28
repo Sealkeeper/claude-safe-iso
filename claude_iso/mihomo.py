@@ -179,7 +179,7 @@ def get_mihomo_status(account: AccountConfig, state_store: StateStore) -> dict[s
     """查询指定账号 Mihomo 实例当前运行状态。"""
     state = state_store.prune_dead_apps(account.account_id)
     info = state.get("mihomo")
-    port_open = is_tcp_port_open("127.0.0.1", account.mihomo_port, timeout=0.35)
+    port_open = is_tcp_port_open("127.0.0.1", account.mihomo_port, timeout=0.1)
     pid = int(info["pid"]) if info and info.get("pid") else None
     running = bool(pid and is_pid_running(pid) and port_open)
     return {
