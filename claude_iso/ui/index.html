@@ -367,7 +367,7 @@
           <div class="view-header">
             <div>
               <h1 id="cfgViewTitle">账号与代理配置</h1>
-              <p class="view-desc">日常只需完成下面 3 步即可上号，所有密钥自动分离保存于 config/secrets.env</p>
+              <p class="view-desc">默认 2 步单跳直连即可上号，如需链式加速可按需添加中转；所有密钥自动分离保存于 config/secrets.env</p>
             </div>
             <div class="view-actions">
               <button class="btn btn-secondary" id="btnCfgSave">仅保存</button>
@@ -393,11 +393,14 @@
             </div>
           </div>
 
-          <!-- 步骤 2：第一跳中转（可选） -->
-          <div class="panel-card" id="relayPanelCard">
+          <!-- 步骤 2：第一跳中转（默认隐藏，点击“+ 添加第一跳中转”后按需显示） -->
+          <div class="panel-card hidden" id="relayPanelCard">
             <div class="panel-head">
               <h3><span class="step-num">2</span> 第一跳：中转入口 <span class="secret-tag">可选 · 密钥分离</span></h3>
-              <label class="switch-item"><input type="checkbox" id="f_use_relay" checked><span>启用中转</span></label>
+              <div class="quick-action-group">
+                <input type="checkbox" id="f_use_relay" class="hidden">
+                <button type="button" class="btn btn-danger-soft btn-sm" id="btnRemoveRelayHop" title="移除第一跳中转，切回单跳直连">移除中转</button>
+              </div>
             </div>
             <div class="quick-summary-bar">
               <div class="quick-summary-text mono" id="relayQuickSummary">尚未设置中转节点</div>
@@ -493,10 +496,10 @@
             </details>
           </div>
 
-          <!-- 步骤 3：第二跳静态住宅出口 -->
+          <!-- 静态住宅出口（无中转时为步骤 2，添加中转后自动变为步骤 3） -->
           <div class="panel-card">
             <div class="panel-head">
-              <h3><span class="step-num">3</span> <span id="exitStepTitle">第二跳：静态住宅出口</span> <span class="secret-tag">自动锁 IP 与时区</span></h3>
+              <h3><span class="step-num" id="exitStepNum">2</span> <span id="exitStepTitle">静态住宅出口（单跳直连）</span> <span class="secret-tag">自动锁 IP 与时区</span></h3>
               <div class="quick-action-group">
                 <button type="button" class="btn btn-secondary btn-sm" id="btnTestExit" title="实测出口真实 IP、延迟、纯净度与 Claude 连通性（不覆盖已锁 IP）">测试出口</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnOpenClashImportExit">从 Clash Verge 选出口</button>
@@ -593,6 +596,11 @@
               </div>
             </details>
           </div>
+
+          <button type="button" class="btn-add-relay-bar" id="btnAddRelayHop">
+            <span>+ 添加第一跳中转</span>
+            <span class="btn-add-relay-hint">国内直连住宅 IP 偏慢、或需「中转加速 + 静态出口」双跳链式时按需添加</span>
+          </button>
 
           <!-- 默认折叠：全部高级端口、隔离与运维选项 -->
           <details class="adv-details adv-card" id="accountAdvDetails">

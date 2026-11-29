@@ -70,6 +70,7 @@ from .monitor import (
 from .profile_ops import (
     archive_and_reset_account_profile,
     list_profile_archives,
+    purge_account_local_data,
     restore_profile_archive,
 )
 from .sandboxie import (
@@ -1512,6 +1513,7 @@ class DesktopBridge(QObject):
                 "locale": "en_US.UTF-8",
                 "allow_wsl_lan": False,
                 "ipv6": False,
+                "use_relay": False,
                 "relay_type": "http",
                 "relay_port": 7897,
                 "relay_udp": True,
@@ -1548,12 +1550,33 @@ class DesktopBridge(QObject):
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     @Slot(str, result=str)
-    def deleteAccount(self, account_id: str) -> str:  # noqa: N802
+    def deleteAccount(self, account_id_or_json: str) -> str:  # noqa: N802
         try:
-            delete_account_profile(self.app_cfg.config_path, self.app_cfg.secrets_path, account_id)
+            raw = (account_id_or_json or "").strip()
+            purge_data = False
+            if raw.startswith("{"):
+                parsed = json.loads(raw)
+                account_id = str(parsed.get("account_id") or "").strip()
+                purge_data = bool(parsed.get("purge_data", False))
+            else:
+                account_id = raw
+
+            if len(self.app_cfg.accounts) <= 1:
+                raise ConfigError("至少需要保留 1 个账号配置。")
+            acc = self.app_cfg.get_account(account_id)
+
+            if purge_data:
+                purge_account_local_data(acc, self.app_cfg.global_cfg, self.state_store)
+            delete_account_profile(
+                self.app_cfg.config_path,
+                self.app_cfg.secrets_path,
+                account_id,
+                remove_secrets=purge_data,
+            )
             self._reload_config()
-            self._emit_log("WARN", f"已从配置中移除账号：{account_id}")
-            return json.dumps({"ok": True}, ensure_ascii=False)
+            suffix = "（已彻底清理本地数据、沙盒残留与密钥）" if purge_data else "（保留历史本地数据目录）"
+            self._emit_log("WARN", f"已移除账号：{account_id}{suffix}")
+            return json.dumps({"ok": True, "purged": purge_data}, ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 

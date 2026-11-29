@@ -482,14 +482,68 @@ def save_global_settings(
     _atomic_write_yaml(config_path, raw)
 
 
-def delete_account_profile(config_path: Path, secrets_path: Path, account_id: str) -> None:
-    """从 accounts.yaml 中删除指定账号（至少保留 1 个账号）。"""
-    raw = _load_raw_yaml(config_path)
-    accounts = raw.get("accounts", {})
-    if account_id not in accounts:
-        raise ConfigError(f"账号不存在：{account_id}")
-    if len(accounts) <= 1:
-        raise ConfigError("至少需要保留 1 个账号配置。")
-    del accounts[account_id]
-    _atomic_write_yaml(config_path, raw)
-    load_config(config_path=config_path, secrets_path=secrets_path)
+def _collect_referenced_env_keys(obj: Any) -> set[str]:
+    """收集配置对象中所有 ${VAR} 引用的密钥键名，防止删号时误删其他账号仍在使用的键。"""
+    refs: set[str] = set()
+    if isinstance(obj, str):
+        for m in re.finditer(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", obj):
+            refs.add(m.group(1).upper())
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            refs.update(_collect_referenced_env_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            refs.update(_collect_referenced_env_keys(item))
+    return refs
+
+
+def remove_account_secret_keys(
+    secrets_path: Path,
+    account_id: str,
+    keep_keys: set[str] | None = None,
+) -> int:
+    """从 config/secrets.env 中清理指定账号前缀的 RELAY/EXIT 密钥条目（跳过仍被引用的键，不留垃圾）。"""
+    if not secrets_path.is_file():
+        return 0
+    prefix = account_id.strip().upper()
+    key_pat = re.compile(rf"^{re.escape(prefix)}_(?:RELAY|EXIT)(?:_|$)")
+    protected = {k.upper() for k in (keep_keys or set())}
+    with _CONFIG_WRITE_LOCK:
+        lines = secrets_path.read_text(encoding="utf-8-sig").splitlines()
+        kept: list[str] = []
+        removed = 0
+        for line in lines:
+            m = ENV_LINE_RE.match(line)
+            if m:
+                k_up = m.group(1).upper()
+                if key_pat.match(k_up) and k_up not in protected:
+                    removed += 1
+                    continue
+            kept.append(line)
+        if removed > 0:
+            tmp = secrets_path.with_name(f"{secrets_path.stem}.{os.getpid()}.{threading.get_ident()}.env.tmp")
+            tmp.write_text("\n".join(kept).rstrip() + "\n", encoding="utf-8")
+            os.replace(tmp, secrets_path)
+        return removed
+
+
+def delete_account_profile(
+    config_path: Path,
+    secrets_path: Path,
+    account_id: str,
+    remove_secrets: bool = False,
+) -> None:
+    """从 accounts.yaml 中删除指定账号（至少保留 1 个账号），可选同步清理 secrets.env 中的对应密钥。"""
+    with _CONFIG_WRITE_LOCK:
+        raw = _load_raw_yaml(config_path)
+        accounts = raw.get("accounts", {})
+        if account_id not in accounts:
+            raise ConfigError(f"账号不存在：{account_id}")
+        if len(accounts) <= 1:
+            raise ConfigError("至少需要保留 1 个账号配置。")
+        del accounts[account_id]
+        _atomic_write_yaml(config_path, raw)
+        if remove_secrets:
+            keep_keys = _collect_referenced_env_keys(raw)
+            remove_account_secret_keys(secrets_path, account_id, keep_keys=keep_keys)
+        load_config(config_path=config_path, secrets_path=secrets_path)

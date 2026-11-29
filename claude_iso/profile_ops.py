@@ -187,3 +187,46 @@ def restore_profile_archive(
         "restored_files": restored_files,
         "profile_dir": str(profile_dir),
     }
+
+
+def purge_account_local_data(
+    account: AccountConfig,
+    global_cfg: GlobalConfig,
+    state_store: StateStore,
+) -> dict[str, Any]:
+    """删除账号时可选彻底清理本地 Profile、Mihomo 配置、沙盒残留、运行状态与日志（不留垃圾）。"""
+    _stop_account_before_profile_op(account, global_cfg, state_store)
+
+    sandbox_wiped = False
+    sb_info = detect_sandboxie(global_cfg)
+    if sb_info["installed"] and sb_info["start_exe"]:
+        sandbox_wiped = delete_sandboxie_box_contents(
+            account.sandbox_name or f"ClaudeIso_{account.account_id}",
+            sb_info["start_exe"],
+        )
+
+    removed_paths: list[str] = []
+    rt = global_cfg.runtime_dir
+    for d in (rt / "profiles" / account.account_id, rt / "mihomo" / account.account_id):
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
+            removed_paths.append(str(d))
+
+    for f in (
+        rt / "state" / f"{account.account_id}.json",
+        rt / "state" / f"{account.account_id}.lock",
+        rt / "sandboxie" / f"{account.account_id}.ini",
+        rt / "logs" / f"mihomo-{account.account_id}.log",
+    ):
+        try:
+            if f.is_file():
+                f.unlink()
+                removed_paths.append(str(f))
+        except OSError:
+            pass
+
+    return {
+        "account_id": account.account_id,
+        "sandbox_wiped": sandbox_wiped,
+        "removed_count": len(removed_paths),
+    }

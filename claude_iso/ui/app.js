@@ -502,7 +502,7 @@
         desc:
           sbEscapeCount > 0
             ? "检测到受管应用脱离沙盒运行，已触发严重风险告警"
-            : "独占浏览器与桌面数据 · 封禁宿主机目录 · 启动后反查入笼 · 4px 色框",
+            : "独占浏览器与桌面数据 · 封禁宿主机与密钥目录 · 启动后反查入笼 · 4px 色框",
       },
       {
         title: "4. 时区与语言一致",
@@ -519,8 +519,8 @@
       {
         title: "6. 持续守护与熔断",
         level: critLeaks > 0 ? "bad" : warnLeaks > 0 || !killOn ? "warn" : "ok",
-        badge: critLeaks > 0 ? `直连 ×${critLeaks}` : warnLeaks > 0 ? `提示 ×${warnLeaks}` : killOn ? "实时守护中" : "熔断关闭",
-        desc: "后台持续复核出口 IP 与异常连接 · 发现风险自动切断通道",
+        badge: critLeaks > 0 ? `风险 ×${critLeaks}` : warnLeaks > 0 ? `提示 ×${warnLeaks}` : killOn ? "实时守护中" : "熔断关闭",
+        desc: "后台持续复核出口 IP 与异常连接 · 发现直连或脱笼自动强杀进程并断网",
       },
     ];
 
@@ -981,9 +981,15 @@
 
   function updateRelayEnabledUI() {
     const enabled = $("f_use_relay").checked;
-    $("relayPanelCard")?.classList.toggle("relay-disabled", !enabled);
+    $("relayPanelCard")?.classList.toggle("hidden", !enabled);
+    $("relayPanelCard")?.classList.remove("relay-disabled");
+    $("btnAddRelayHop")?.classList.toggle("hidden", enabled);
     $("relayQuickActions")?.classList.toggle("hidden", !enabled);
     $("relayAdvDetails")?.classList.toggle("hidden", !enabled);
+    const numEl = $("exitStepNum");
+    if (numEl) {
+      numEl.textContent = enabled ? "3" : "2";
+    }
     const titleEl = $("exitStepTitle");
     if (titleEl) {
       titleEl.textContent = enabled ? "第二跳：静态住宅出口" : "静态住宅出口（单跳直连）";
@@ -1241,20 +1247,32 @@
   function confirmDeleteAccount(id) {
     if (!id) return;
     openModal(
-      "确认移除账号",
-      `<p style="margin:0;color:var(--text-secondary)">确定从 config/accounts.yaml 移除账号 <strong style="color:#fff">${esc(id)}</strong>？（不会删除历史 Profile 数据目录）</p>`,
+      "确认删除账号",
+      `
+        <p style="margin:0 0 12px;color:var(--text-secondary)">确定移除账号 <strong style="color:#fff">${esc(id)}</strong>？</p>
+        <label class="switch-item" style="display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid var(--border-subtle);cursor:pointer">
+          <input type="checkbox" id="chkPurgeAccData" checked style="margin-top:2px">
+          <span style="font-size:12.5px;line-height:1.45;color:var(--text-primary)">
+            同时彻底清理本地浏览器数据、沙盒残留、日志与密钥<span style="color:var(--text-muted)">（不留垃圾；取消勾选则仅移除配置）</span>
+          </span>
+        </label>
+      `,
       [
         { label: "取消", cls: "btn-subtle", onClick: closeModal },
         {
           label: "确认删除",
           cls: "btn-danger-soft",
           onClick: () => {
-            state.bridge?.deleteAccount(id, (resStr) => {
+            const purge = Boolean($("chkPurgeAccData")?.checked);
+            state.bridge?.deleteAccount(JSON.stringify({ account_id: id, purge_data: purge }), (resStr) => {
               const res = JSON.parse(resStr);
               if (res.ok) {
                 closeModal();
                 if (state.currentAccountId === id) state.currentAccountId = null;
-                showToast(`已移除账号 ${id}`, "warn");
+                showToast(
+                  purge ? `已彻底删除账号 ${id} 并清理本地数据` : `已移除账号 ${id}（保留本地数据）`,
+                  "warn"
+                );
               } else {
                 showToast(res.error || "删除失败", "bad");
               }
@@ -1677,6 +1695,19 @@
     $("view-settings")?.addEventListener("change", () => { state.globalFormDirty = true; });
 
     $("f_use_relay").addEventListener("change", () => {
+      state.accountFormDirty = true;
+      updateRelayEnabledUI();
+      renderQuickConfigSummaries();
+    });
+    $("btnAddRelayHop")?.addEventListener("click", () => {
+      $("f_use_relay").checked = true;
+      state.accountFormDirty = true;
+      updateRelayEnabledUI();
+      renderQuickConfigSummaries();
+      $("relayPanelCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    $("btnRemoveRelayHop")?.addEventListener("click", () => {
+      $("f_use_relay").checked = false;
       state.accountFormDirty = true;
       updateRelayEnabledUI();
       renderQuickConfigSummaries();

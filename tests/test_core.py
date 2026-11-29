@@ -1844,6 +1844,59 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertIn("ClosedFilePath=", ini_txt)
             self.assertIn(str((app_cfg.global_cfg.runtime_dir / "mihomo").resolve()), ini_txt)
 
+    def test_delete_account_with_optional_purge_cleans_files_and_secrets(self) -> None:
+        from unittest.mock import patch
+
+        from claude_iso.config_editor import delete_account_profile
+        from claude_iso.profile_ops import purge_account_local_data
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc2 = app_cfg.get_account("acc2")
+            rt = app_cfg.global_cfg.runtime_dir
+            store = StateStore(rt)
+
+            # 为 acc1 与 acc2 同时制造运行目录、状态、日志与沙盒配置
+            for aid in ("acc1", "acc2"):
+                (rt / "profiles" / aid / "edge").mkdir(parents=True, exist_ok=True)
+                (rt / "profiles" / aid / "edge" / "Cookies").write_text(f"cookie-{aid}", encoding="utf-8")
+                (rt / "mihomo" / aid).mkdir(parents=True, exist_ok=True)
+                (rt / "mihomo" / aid / "config.yaml").write_text("mixed-port: 17891\n", encoding="utf-8")
+                (rt / "state").mkdir(parents=True, exist_ok=True)
+                (rt / "state" / f"{aid}.json").write_text("{}", encoding="utf-8")
+                (rt / "sandboxie").mkdir(parents=True, exist_ok=True)
+                (rt / "sandboxie" / f"{aid}.ini").write_text("[Box]\n", encoding="utf-8")
+                (rt / "logs").mkdir(parents=True, exist_ok=True)
+                (rt / "logs" / f"mihomo-{aid}.log").write_text("log\n", encoding="utf-8")
+
+            with patch("claude_iso.profile_ops.detect_sandboxie", return_value={"installed": False, "start_exe": ""}), patch(
+                "claude_iso.profile_ops.stop_mihomo", return_value=True
+            ), patch("claude_iso.monitor.snapshot_processes", return_value={}):
+                purge_res = purge_account_local_data(acc2, app_cfg.global_cfg, store)
+
+            self.assertGreaterEqual(purge_res["removed_count"], 5)
+            self.assertFalse((rt / "profiles" / "acc2").exists())
+            self.assertFalse((rt / "mihomo" / "acc2").exists())
+            self.assertFalse((rt / "state" / "acc2.json").exists())
+            self.assertFalse((rt / "sandboxie" / "acc2.ini").exists())
+            self.assertFalse((rt / "logs" / "mihomo-acc2.log").exists())
+            # acc1 的全部本地文件必须完好无损
+            self.assertTrue((rt / "profiles" / "acc1" / "edge" / "Cookies").is_file())
+            self.assertTrue((rt / "mihomo" / "acc1" / "config.yaml").is_file())
+            self.assertTrue((rt / "state" / "acc1.json").is_file())
+
+            # 删除配置并同步清理 ACC2_* 密钥，同时保留 ACC1_* 密钥
+            delete_account_profile(cfg_path, sec_path, "acc2", remove_secrets=True)
+            sec_after = sec_path.read_text(encoding="utf-8")
+            self.assertNotIn("ACC2_EXIT_SERVER=", sec_after)
+            self.assertNotIn("ACC2_RELAY_SERVER=", sec_after)
+            self.assertIn("ACC1_EXIT_SERVER=", sec_after)
+            self.assertIn("ACC1_RELAY_SERVER=", sec_after)
+            reloaded = load_config(config_path=cfg_path, secrets_path=sec_path)
+            self.assertEqual(list(reloaded.accounts.keys()), ["acc1"])
+
 
 if __name__ == "__main__":
     unittest.main()
