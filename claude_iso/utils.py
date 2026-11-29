@@ -9,6 +9,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -20,7 +21,11 @@ try:
 except ImportError:  # pragma: no cover - 无 psutil 时自动降级
     psutil = None
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if getattr(sys, "frozen", False):
+    # PyInstaller 冻结便携版：将 PROJECT_ROOT 指向可执行文件所在目录（与 config/、bin/、runtime/ 同级）
+    PROJECT_ROOT = Path(sys.executable).resolve().parent
+else:
+    PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # 常见 Windows TimeZoneKeyName 到 IANA 时区的映射，用于启动前时区一致性提示与门禁
 WINDOWS_TZ_TO_IANA: dict[str, str] = {

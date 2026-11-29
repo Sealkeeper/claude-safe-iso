@@ -29,6 +29,16 @@ $IconSrc = Join-Path $ProjectRoot "assets\claude-iso.ico"
 $AssetsSrc = Join-Path $ProjectRoot "assets"
 $EntrySrc = Join-Path $ProjectRoot "claude-iso-gui.py"
 
+$ExcludeModules = @(
+    "matplotlib", "numpy", "scipy", "pandas", "PIL", "Pillow",
+    "tkinter", "_tkinter", "turtle", "unittest", "test", "pydoc_data",
+    "torch", "torchvision", "torchaudio", "tensorflow", "keras", "cv2",
+    "IPython", "ipykernel", "ipywidgets", "jupyter", "notebook", "nbformat",
+    "pytest", "playwright", "selenium", "lxml", "sympy", "sklearn", "skimage",
+    "PyQt5", "PyQt6", "wx", "bokeh", "plotly", "seaborn", "statsmodels",
+    "boto3", "botocore", "grpc", "sqlalchemy", "django", "flask", "fastapi", "uvicorn"
+)
+
 $ArgsList = @(
     "--noconfirm",
     "--clean",
@@ -40,6 +50,9 @@ $ArgsList = @(
     "--specpath", $WorkPath,
     "--add-data", "$UiSrc;claude_iso\ui"
 )
+foreach ($mod in $ExcludeModules) {
+    $ArgsList += @("--exclude-module", $mod)
+}
 
 if (Test-Path $IconSrc) {
     $ArgsList += @("--icon", $IconSrc)

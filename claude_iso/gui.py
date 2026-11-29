@@ -112,9 +112,13 @@ UI_DIR = Path(__file__).resolve().parent / "ui"
 
 def create_app_icon() -> QIcon:
     """加载或动态绘制客户端高分图标。"""
-    ico_file = PROJECT_ROOT / "assets" / "claude-iso.ico"
-    if ico_file.is_file():
-        return QIcon(str(ico_file))
+    bundle_root = Path(getattr(sys, "_MEIPASS", PROJECT_ROOT))
+    for ico_file in (
+        bundle_root / "assets" / "claude-iso.ico",
+        PROJECT_ROOT / "assets" / "claude-iso.ico",
+    ):
+        if ico_file.is_file():
+            return QIcon(str(ico_file))
 
     pix = QPixmap(64, 64)
     pix.fill(Qt.GlobalColor.transparent)
