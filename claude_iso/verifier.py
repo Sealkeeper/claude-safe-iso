@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -97,11 +98,24 @@ def parse_cloudflare_trace(body: str) -> dict[str, str]:
     return parsed
 
 
+class _StrictProxyHandler(urllib.request.ProxyHandler):
+    """强制所有 HTTP/HTTPS 请求走指定代理，完全忽略系统 ProxyOverride / NO_PROXY 排除规则。"""
+
+    def __init__(self, proxy_url: str) -> None:
+        super().__init__({"http": proxy_url, "https": proxy_url})
+        parsed = urllib.parse.urlparse(proxy_url)
+        self._proxy_scheme = parsed.scheme or "http"
+        self._proxy_host = parsed.netloc or proxy_url
+
+    def proxy_open(self, req: urllib.request.Request, proxy: str, type: str) -> Any:  # noqa: A002
+        # 不调用 urllib.request.proxy_bypass()，彻底杜绝宿主机代理排除表导致直连
+        req.set_proxy(self._proxy_host, self._proxy_scheme)
+        return None
+
+
 def _build_strict_proxy_opener(proxy_url: str) -> urllib.request.OpenerDirector:
-    """构造严格只走指定代理的 opener（绝不继承系统/环境变量代理，绝不直连）。"""
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-    )
+    """构造严格只走指定代理的 opener（绝不继承系统/环境变量代理，绝不受 NO_PROXY/ProxyOverride 绕过）。"""
+    return urllib.request.build_opener(_StrictProxyHandler(proxy_url))
 
 
 def fetch_cloudflare_trace(
@@ -109,11 +123,19 @@ def fetch_cloudflare_trace(
     trace_urls: tuple[str, ...] | list[str],
     timeout_sec: float = 12.0,
 ) -> tuple[dict[str, str], str, int]:
-    """强制仅经由指定代理请求 Cloudflare Trace，绝不读取系统代理或直连回退。"""
+    """强制仅经由指定代理请求 Cloudflare Trace，带总时限预算，绝不读取系统代理或直连回退。"""
     opener = _build_strict_proxy_opener(proxy_url)
     errors: list[str] = []
+    total_budget = max(3.0, float(timeout_sec))
+    deadline = time.monotonic() + total_budget
+    url_list = list(trace_urls)
+    per_try_cap = max(3.0, total_budget / 2.0) if len(url_list) > 1 else total_budget
 
-    for url in trace_urls:
+    for url in url_list:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.2:
+            errors.append(f"{url}: 超过总探测时限 ({total_budget:.0f}s)")
+            break
         req = urllib.request.Request(
             url,
             headers={
@@ -123,7 +145,7 @@ def fetch_cloudflare_trace(
         )
         t0 = time.monotonic()
         try:
-            with opener.open(req, timeout=timeout_sec) as resp:
+            with opener.open(req, timeout=min(remaining, per_try_cap)) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
             latency_ms = int((time.monotonic() - t0) * 1000)
             parsed = parse_cloudflare_trace(raw)

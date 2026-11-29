@@ -1807,6 +1807,43 @@ class V11UxUpgradeTests(unittest.TestCase):
                 _apply_archive_overlay(root, b"CORRUPT_ZIP_DATA")
             self.assertEqual(init_f.read_text(encoding="utf-8"), '__version__ = "1.4.0"\n')
 
+    def test_v141_strict_proxy_ignores_bypass_and_listpids_error_safe(self) -> None:
+        import urllib.request
+        from unittest.mock import patch
+
+        from claude_iso.sandboxie import list_sandboxie_box_pids, render_sandboxie_section
+        from claude_iso.verifier import _StrictProxyHandler
+
+        # 1) 即使系统 proxy_bypass 返回 True（如 NO_PROXY=*），_StrictProxyHandler 依然强行绑定目标代理
+        handler = _StrictProxyHandler("http://127.0.0.1:18891")
+        req = urllib.request.Request("https://www.cloudflare.com/cdn-cgi/trace")
+        with patch("urllib.request.proxy_bypass", return_value=True):
+            handler.proxy_open(req, "http://127.0.0.1:18891", "https")
+        self.assertEqual(req.host, "127.0.0.1:18891")
+
+        # 2) /listpids 命令超时或非 0 退出码时返回 None（而非空列表 []），防止巡检误杀正常浏览器
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_start = tmp / "Start.exe"
+            fake_start.write_text("stub", encoding="utf-8")
+
+            class _FailRes:
+                returncode = 1
+                stdout = ""
+
+            with patch("claude_iso.sandboxie.subprocess.run", return_value=_FailRes()):
+                self.assertIsNone(list_sandboxie_box_pids("ClaudeIso_acc1", fake_start))
+
+            with patch("claude_iso.sandboxie.subprocess.run", side_effect=TimeoutError("timeout")):
+                self.assertIsNone(list_sandboxie_box_pids("ClaudeIso_acc1", fake_start))
+
+            # 3) 沙盒默认封禁本项目 config/ 与 runtime/mihomo/ 目录，防越权读取密钥与明文配置
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            ini_txt = render_sandboxie_section(app_cfg.get_account("acc1"), app_cfg.global_cfg)
+            self.assertIn("ClosedFilePath=", ini_txt)
+            self.assertIn(str((app_cfg.global_cfg.runtime_dir / "mihomo").resolve()), ini_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

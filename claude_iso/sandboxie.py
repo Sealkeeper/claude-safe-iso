@@ -214,13 +214,17 @@ def build_sandboxie_entries(
         ws_resolved = workspace_dir.resolve()
         entries.append(("OpenFilePath", f"{ws_resolved}\\*", True))
 
-    # 封堵宿主机默认浏览器与 Claude 个人配置，彻底防止串号
+    # 封堵宿主机默认浏览器、Claude 个人配置以及本项目密钥/代理配置目录，彻底防止串号与越权读凭据
+    project_cfg_dir = str((PROJECT_ROOT / "config").resolve())
+    mihomo_runtime_dir = str((global_cfg.runtime_dir / "mihomo").resolve())
     for closed in (
         r"%LOCALAPPDATA%\Google\Chrome\User Data",
         r"%LOCALAPPDATA%\Microsoft\Edge\User Data",
         r"%APPDATA%\Claude",
         r"%LOCALAPPDATA%\Claude",
         r"%USERPROFILE%\.claude",
+        project_cfg_dir,
+        mihomo_runtime_dir,
     ):
         entries.append(("ClosedFilePath", closed, True))
 
@@ -301,6 +305,8 @@ def ensure_sandboxie_box(
                 "installed": True,
                 "applied": True,
                 "skipped_rewrite": True,
+                "wfp_verified": True,
+                "wfp_reason": str(live_chk.get("reason") or ""),
                 "needs_admin": False,
                 "box_name": box_name,
                 "snippet_path": str(snippet_path),
@@ -465,11 +471,11 @@ def parse_sandboxie_listpids(output: str) -> list[int]:
     return [pid for pid in nums[1 : 1 + count] if pid > 0]
 
 
-def list_sandboxie_box_pids(box_name: str, start_exe: Path | str) -> list[int]:
-    """查询指定 Sandboxie 沙盒内当前正在运行的全部进程 PID。"""
+def list_sandboxie_box_pids(box_name: str, start_exe: Path | str) -> list[int] | None:
+    """查询指定 Sandboxie 沙盒内当前活跃 PID；查询超时或命令失败返回 None（与明确为空 [] 严格区分防误杀）。"""
     exe = Path(start_exe)
     if not exe.is_file():
-        return []
+        return None
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:
         res = subprocess.run(
@@ -483,10 +489,10 @@ def list_sandboxie_box_pids(box_name: str, start_exe: Path | str) -> list[int]:
             creationflags=creationflags,
         )
         if res.returncode != 0:
-            return []
+            return None
         return parse_sandboxie_listpids(res.stdout)
     except Exception:
-        return []
+        return None
 
 
 def _get_pid_process_name(pid: int) -> str:
@@ -534,8 +540,10 @@ def verify_box_process_containment(
     last_pids: list[int] = []
 
     while time.monotonic() <= deadline:
-        last_pids = list_sandboxie_box_pids(box_name, start_exe)
-        if last_pids:
+        queried = list_sandboxie_box_pids(box_name, start_exe)
+        if queried is not None:
+            last_pids = queried
+        if queried:
             if not norm_expected:
                 new_pids = [p for p in last_pids if p not in prior] if prior else last_pids
                 if new_pids:

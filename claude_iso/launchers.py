@@ -219,7 +219,10 @@ def _apply_sandbox_wrapper(
                     f"沙盒 [{box_name}] WFP 策略写入失败，已中止启动防裸奔：{apply_res.get('detail')}"
                 )
             notes.append(str(apply_res["detail"]))
-            if sb.get("sbie_ini_exe"):
+            if apply_res.get("wfp_verified"):
+                if apply_res.get("wfp_reason"):
+                    notes.append(str(apply_res["wfp_reason"]))
+            elif sb.get("sbie_ini_exe"):
                 wfp_chk = verify_sandboxie_wfp_rules(box_name, sb["sbie_ini_exe"], account.mihomo_port)
                 if not wfp_chk.get("ok"):
                     raise LauncherError(
@@ -687,7 +690,7 @@ def execute_launch(
         and Path(spec.command[0]).name.lower() == "start.exe"
     )
     before_box_pids: set[int] = (
-        set(list_sandboxie_box_pids(spec.sandbox_name, spec.command[0]))  # type: ignore[arg-type]
+        set(list_sandboxie_box_pids(spec.sandbox_name, spec.command[0]) or ())  # type: ignore[arg-type]
         if is_sb_start
         else set()
     )

@@ -901,7 +901,9 @@ def collect_all_audits(
             and bool(state.get("apps"))
         ):
             box_name = account.sandbox_name or f"ClaudeIso_{account.account_id}"
-            box_pids = set(list_sandboxie_box_pids(box_name, sb_info["start_exe"]))
+            raw_box_pids = list_sandboxie_box_pids(box_name, sb_info["start_exe"])
+            if raw_box_pids is not None:
+                box_pids = set(raw_box_pids)
 
         audit = audit_account_connections(
             account=account,
