@@ -16,6 +16,7 @@ from .config import AccountConfig, GlobalConfig
 from .sandboxie import (
     detect_sandboxie,
     ensure_sandboxie_box,
+    list_sandboxie_box_pids,
     terminate_sandboxie_box,
     verify_box_process_containment,
     verify_sandboxie_wfp_rules,
@@ -676,6 +677,18 @@ def execute_launch(
     if os.name == "nt":
         creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
+    is_sb_start = bool(
+        spec.sandbox_active
+        and spec.sandbox_name
+        and spec.command
+        and Path(spec.command[0]).name.lower() == "start.exe"
+    )
+    before_box_pids: set[int] = (
+        set(list_sandboxie_box_pids(spec.sandbox_name, spec.command[0]))  # type: ignore[arg-type]
+        if is_sb_start
+        else set()
+    )
+
     proc = subprocess.Popen(
         spec.command,
         env=spec.env,
@@ -694,21 +707,30 @@ def execute_launch(
 
     sandbox_verified = False
     sandbox_pids: list[int] = []
-    if (
-        spec.sandbox_active
-        and spec.sandbox_name
-        and spec.command
-        and Path(spec.command[0]).name.lower() == "start.exe"
-    ):
+    if is_sb_start and spec.sandbox_name:
+        if spec.kind == "chrome":
+            expected_names: tuple[str, ...] = ("chrome.exe",)
+        elif spec.kind == "edge":
+            expected_names = ("msedge.exe",)
+        elif spec.kind == "claude_desktop":
+            expected_names = ("claude.exe", "claude-desktop.exe")
+        elif len(spec.command) >= 3:
+            expected_names = (Path(spec.command[2]).name.lower(),)
+        else:
+            expected_names = ()
+
         containment = verify_box_process_containment(
             spec.sandbox_name,
             spec.command[0],
             timeout_sec=5.0,
+            expected_exe_names=expected_names,
+            before_pids=before_box_pids,
         )
         if not containment["verified"]:
             stop_cdp_timezone_guard(account.account_id)
             terminate_pid(proc.pid, include_tree=True)
-            terminate_sandboxie_box(spec.sandbox_name, spec.command[0])
+            if not before_box_pids:
+                terminate_sandboxie_box(spec.sandbox_name, spec.command[0])
             raise LauncherError(
                 f"启动后沙盒入笼核验失败：{containment['detail']}，已中止启动防裸奔。"
             )

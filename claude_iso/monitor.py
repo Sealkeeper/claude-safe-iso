@@ -745,7 +745,10 @@ def enforce_kill_switch(
     trigger: str | None = None
     detail = ""
 
-    if audit.has_critical_leak:
+    if audit.sandbox_escape_pids:
+        trigger = "SANDBOX_ESCAPE"
+        detail = f"检测到 {len(audit.sandbox_escape_pids)} 个受管进程脱离沙盒裸奔 (PID: {', '.join(str(p) for p in audit.sandbox_escape_pids)})"
+    elif audit.has_critical_leak:
         trigger = "CRITICAL_LEAK"
         crit_items = [f for f in audit.all_findings if f.severity == "CRITICAL"]
         first = crit_items[0]
@@ -761,12 +764,25 @@ def enforce_kill_switch(
         return None
 
     action = (global_cfg.kill_switch_action or "stop_mihomo").strip().lower()
+    effective_action = action
     killed_pids: list[int] = []
     mihomo_stopped = False
     sandbox_terminated = False
 
     if not dry_run:
         if action == "stop_mihomo":
+            # 脱笼或绕过代理的公网直连进程无法靠“仅停 Mihomo”阻断，必须同步精准查杀涉事 PID
+            if trigger in ("SANDBOX_ESCAPE", "CRITICAL_LEAK"):
+                offending_pids = {
+                    f.pid
+                    for f in audit.all_findings
+                    if f.severity == "CRITICAL" and f.category != "MIHOMO_UNEXPECTED_DIRECT" and f.pid > 0
+                } | set(audit.sandbox_escape_pids)
+                for pid in sorted(offending_pids):
+                    if terminate_pid(pid, include_tree=True):
+                        killed_pids.append(pid)
+                if killed_pids:
+                    effective_action = "kill_leaking_pids+stop_mihomo"
             mihomo_stopped = stop_mihomo(account.account_id, state_store, purge_config=False)
         elif action == "kill_all":
             stop_cdp_timezone_guard(account.account_id)
@@ -777,7 +793,7 @@ def enforce_kill_switch(
                 f.pid
                 for f in audit.all_findings
                 if f.severity == "CRITICAL" and f.category != "MIHOMO_UNEXPECTED_DIRECT"
-            }
+            } | set(audit.sandbox_escape_pids)
             for pid in sorted(app_pids | leak_pids):
                 if terminate_pid(pid, include_tree=True):
                     killed_pids.append(pid)
@@ -797,7 +813,7 @@ def enforce_kill_switch(
         timestamp=now_iso(),
         account_id=account.account_id,
         trigger=trigger,
-        action=action,
+        action=effective_action,
         detail=detail,
         killed_pids=tuple(killed_pids),
         mihomo_stopped=mihomo_stopped,
@@ -808,7 +824,7 @@ def enforce_kill_switch(
         state_store.append_kill_event(account.account_id, ev_dict)
         state_store.increment_guard_stats(
             account.account_id,
-            direct_leaks=1 if trigger == "CRITICAL_LEAK" else 0,
+            direct_leaks=1 if trigger in ("CRITICAL_LEAK", "SANDBOX_ESCAPE") else 0,
             kill_blocks=1,
         )
         audit.kill_events.insert(0, ev_dict)

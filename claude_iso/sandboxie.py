@@ -191,7 +191,6 @@ def build_sandboxie_entries(
         ("BlockNetworkFiles", "y", False),
         ("BoxNameTitle", "y", False),
         ("BorderColor", f"{border_hex},on,4", False),
-        ("NetworkEnableWFP", "y", False),
         (
             "NetworkAccess",
             f"*,Allow;Address=127.0.0.1;Port={account.mihomo_port};Protocol=TCP",
@@ -232,10 +231,13 @@ def render_sandboxie_section(
     global_cfg: GlobalConfig,
     workspace_dir: Path | None = None,
 ) -> str:
-    """渲染指定账号的 Sandboxie-Plus WFP 配置片段。"""
+    """渲染指定账号的 Sandboxie-Plus WFP 配置片段（含全局内核 WFP 开关 [GlobalSettings]）。"""
     box_name, entries = build_sandboxie_entries(account, global_cfg, workspace_dir=workspace_dir)
     lines = [
         f"# 自动生成 WFP 硬隔离沙盒配置 | account={account.account_id} | mihomo=127.0.0.1:{account.mihomo_port}",
+        "[GlobalSettings]",
+        "NetworkEnableWFP=y",
+        "",
         f"[{box_name}]",
     ]
     for key, val, _ in entries:
@@ -283,8 +285,29 @@ def ensure_sandboxie_box(
     start_exe = info["start_exe"]
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
-    # 先清除多值策略键再重新写入，确保端口更改后旧规则不会残留
-    for clear_key in ("NetworkAccess", "OpenFilePath", "ClosedFilePath"):
+    # 1) 关键：Sandboxie 驱动仅从 [GlobalSettings] 读取 NetworkEnableWFP=y（必须写全局节）
+    res_global_wfp = subprocess.run(
+        [sbie_ini, "set", "GlobalSettings", "NetworkEnableWFP", "y"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        creationflags=creationflags,
+    )
+    if res_global_wfp.returncode != 0:
+        err_msg = (res_global_wfp.stderr or res_global_wfp.stdout or "").strip() or f"exit={res_global_wfp.returncode}"
+        return {
+            "installed": True,
+            "applied": False,
+            "needs_admin": True,
+            "box_name": box_name,
+            "snippet_path": str(snippet_path),
+            "detail": f"写入 [GlobalSettings] NetworkEnableWFP=y 失败 ({err_msg})；已保存片段：{snippet_path}",
+        }
+
+    # 2) 清除多值策略键与历史遗留的单盒 NetworkEnableWFP，确保端口更改后旧规则不残留
+    for clear_key in ("NetworkEnableWFP", "NetworkAccess", "OpenFilePath", "ClosedFilePath"):
         subprocess.run(
             [sbie_ini, "set", box_name, clear_key, ""],
             capture_output=True,
@@ -339,15 +362,15 @@ def verify_sandboxie_wfp_rules(
     sbie_ini_exe: Path | str,
     expected_port: int,
 ) -> dict[str, Any]:
-    """向 SbieIni.exe 实时反查已生效的 WFP 策略，确保 NetworkEnableWFP=y、*,Block 与专属端口无遗漏。"""
+    """向 SbieIni.exe 实时反查全局内核 WFP 开关（[GlobalSettings]）与账号沙盒网络阻断规则。"""
     ini_bin = Path(sbie_ini_exe)
     if not ini_bin.is_file():
         return {"ok": False, "wfp_enabled": False, "rules": [], "reason": "未找到 SbieIni.exe，无法核验已生效的 WFP 策略"}
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
-    def _q(key: str) -> tuple[int, list[str]]:
+    def _q(section: str, key: str) -> tuple[int, list[str]]:
         res = subprocess.run(
-            [str(ini_bin), "query", box_name, key],
+            [str(ini_bin), "query", section, key],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -359,11 +382,17 @@ def verify_sandboxie_wfp_rules(
         lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
         return res.returncode, lines
 
-    rc_wfp, wfp_vals = _q("NetworkEnableWFP")
+    # 关键：必须校验 [GlobalSettings] 下的 NetworkEnableWFP=y，驱动只读全局节
+    rc_wfp, wfp_vals = _q("GlobalSettings", "NetworkEnableWFP")
     if rc_wfp != 0 or not any(v.lower() == "y" for v in wfp_vals):
-        return {"ok": False, "wfp_enabled": False, "rules": [], "reason": f"沙盒 [{box_name}] 未启用 NetworkEnableWFP=y"}
+        return {
+            "ok": False,
+            "wfp_enabled": False,
+            "rules": [],
+            "reason": "Sandboxie 全局配置 [GlobalSettings] 未启用 NetworkEnableWFP=y，内核 WFP 过滤未生效",
+        }
 
-    rc_net, net_vals = _q("NetworkAccess")
+    rc_net, net_vals = _q(box_name, "NetworkAccess")
     if rc_net != 0 or not net_vals:
         return {"ok": False, "wfp_enabled": True, "rules": [], "reason": f"沙盒 [{box_name}] 缺少 NetworkAccess 规则"}
 
@@ -382,7 +411,7 @@ def verify_sandboxie_wfp_rules(
         "ok": True,
         "wfp_enabled": True,
         "rules": net_vals,
-        "reason": f"WFP 实时核验通过（默认 *,Block，仅放行 :{expected_port}）",
+        "reason": f"全局内核 WFP ([GlobalSettings]=y) 与沙盒策略 (默认 *,Block，仅放行 :{expected_port}) 核验通过",
     }
 
 
@@ -425,28 +454,84 @@ def list_sandboxie_box_pids(box_name: str, start_exe: Path | str) -> list[int]:
         return []
 
 
+def _get_pid_process_name(pid: int) -> str:
+    """获取指定 PID 的进程镜像名（小写），用于精确核验本次启动的目标应用是否入笼。"""
+    try:
+        import psutil  # type: ignore
+
+        return str(psutil.Process(pid).name() or "").strip().lower()
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000  # noqa: N806
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wt.HANDLE
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(512)
+                    size = wt.DWORD(512)
+                    if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                        return Path(buf.value).name.lower()
+                finally:
+                    k32.CloseHandle(h)
+        except Exception:
+            pass
+    return ""
+
+
 def verify_box_process_containment(
     box_name: str,
     start_exe: Path | str,
     timeout_sec: float = 5.0,
     poll_interval: float = 0.2,
+    expected_exe_names: tuple[str, ...] | list[str] | None = None,
+    before_pids: set[int] | None = None,
 ) -> dict[str, Any]:
-    """启动后实测反查指定沙盒内是否存在活跃进程，确认目标应用真正落入沙盒隔离。"""
+    """启动后实测反查指定沙盒内是否真正落入了本次目标进程（避免已有其他应用进程造成假通过）。"""
+    norm_expected = tuple(n.strip().lower() for n in (expected_exe_names or ()) if n and n.strip())
+    prior = set(before_pids or ())
     deadline = time.monotonic() + max(0.2, timeout_sec)
     last_pids: list[int] = []
+
     while time.monotonic() <= deadline:
         last_pids = list_sandboxie_box_pids(box_name, start_exe)
         if last_pids:
-            return {
-                "verified": True,
-                "pids": last_pids,
-                "detail": f"已实测确认 {len(last_pids)} 个进程落入沙盒 [{box_name}]",
-            }
+            if not norm_expected:
+                new_pids = [p for p in last_pids if p not in prior] if prior else last_pids
+                if new_pids:
+                    return {
+                        "verified": True,
+                        "pids": last_pids,
+                        "matched_pids": new_pids,
+                        "detail": f"已实测确认 {len(new_pids)} 个新进程落入沙盒 [{box_name}]",
+                    }
+            else:
+                matched_pids: list[int] = []
+                for pid in last_pids:
+                    pname = _get_pid_process_name(pid)
+                    if pname and any(pname == exp or Path(pname).stem == Path(exp).stem for exp in norm_expected):
+                        matched_pids.append(pid)
+                if matched_pids:
+                    new_matched = [p for p in matched_pids if p not in prior]
+                    return {
+                        "verified": True,
+                        "pids": last_pids,
+                        "matched_pids": new_matched or matched_pids,
+                        "detail": f"已实测确认目标应用 ({'/'.join(norm_expected)}) 落入沙盒 [{box_name}]（匹配 {len(matched_pids)} 进程）",
+                    }
         time.sleep(poll_interval)
+
+    target_desc = f"目标进程 {'/'.join(norm_expected)}" if norm_expected else "目标进程"
     return {
         "verified": False,
-        "pids": [],
-        "detail": f"等待 {timeout_sec:.1f}s 后未在沙盒 [{box_name}] 内检测到目标进程",
+        "pids": last_pids,
+        "matched_pids": [],
+        "detail": f"等待 {timeout_sec:.1f}s 后未在沙盒 [{box_name}] 内检测到 {target_desc}",
     }
 
 

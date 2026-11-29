@@ -1472,6 +1472,104 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertEqual(audit_ok.sandbox_escape_pids, [])
             self.assertTrue(audit_ok.sandbox_verified)
 
+    def test_v131_global_wfp_target_containment_and_escape_kill(self) -> None:
+        from unittest.mock import patch
+
+        from claude_iso.monitor import AccountAudit, enforce_kill_switch
+        from claude_iso.sandboxie import (
+            render_sandboxie_section,
+            verify_box_process_containment,
+            verify_sandboxie_wfp_rules,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            # 1) render_sandboxie_section 必须在 [GlobalSettings] 中声明 NetworkEnableWFP=y
+            ini_txt = render_sandboxie_section(acc1, app_cfg.global_cfg)
+            self.assertIn("[GlobalSettings]\nNetworkEnableWFP=y", ini_txt)
+            box_section = ini_txt.split("[ClaudeIso_acc1]", 1)[1]
+            self.assertNotIn("NetworkEnableWFP", box_section)
+
+            # 2) verify_sandboxie_wfp_rules 查 [GlobalSettings]，未开全局 WFP 时必须失败
+            fake_ini = tmp / "SbieIni.exe"
+            fake_ini.write_text("stub", encoding="utf-8")
+
+            class _FakeRes:
+                def __init__(self, rc: int, out: str) -> None:
+                    self.returncode = rc
+                    self.stdout = out
+                    self.stderr = ""
+
+            def _fake_run_no_global(cmd, **kwargs):
+                if cmd[1:4] == ["query", "GlobalSettings", "NetworkEnableWFP"]:
+                    return _FakeRes(0, "")
+                return _FakeRes(0, "*,Allow;Address=127.0.0.1;Port=17891;Protocol=TCP\n*,Block\n")
+
+            with patch("claude_iso.sandboxie.subprocess.run", side_effect=_fake_run_no_global):
+                chk_fail = verify_sandboxie_wfp_rules("ClaudeIso_acc1", fake_ini, 17891)
+                self.assertFalse(chk_fail["ok"])
+                self.assertIn("GlobalSettings", chk_fail["reason"])
+
+            # 3) 先开了 chrome.exe 在盒内，再启动 Claude Desktop 时，绝不因 chrome.exe 假阳通过
+            fake_start = tmp / "Start.exe"
+            fake_start.write_text("stub", encoding="utf-8")
+            with patch("claude_iso.sandboxie.list_sandboxie_box_pids", return_value=[3001]), patch(
+                "claude_iso.sandboxie._get_pid_process_name", return_value="chrome.exe"
+            ):
+                res_desktop = verify_box_process_containment(
+                    "ClaudeIso_acc1",
+                    fake_start,
+                    timeout_sec=0.25,
+                    poll_interval=0.05,
+                    expected_exe_names=("claude.exe", "claude-desktop.exe"),
+                    before_pids={3001},
+                )
+                self.assertFalse(res_desktop["verified"])
+
+            # 当 claude.exe 真的进入沙盒后通过校验
+            with patch("claude_iso.sandboxie.list_sandboxie_box_pids", return_value=[3001, 3002]), patch(
+                "claude_iso.sandboxie._get_pid_process_name",
+                side_effect=lambda p: "chrome.exe" if p == 3001 else "claude.exe",
+            ):
+                res_desktop_ok = verify_box_process_containment(
+                    "ClaudeIso_acc1",
+                    fake_start,
+                    timeout_sec=0.25,
+                    poll_interval=0.05,
+                    expected_exe_names=("claude.exe", "claude-desktop.exe"),
+                    before_pids={3001},
+                )
+                self.assertTrue(res_desktop_ok["verified"])
+                self.assertEqual(res_desktop_ok["matched_pids"], [3002])
+
+            # 4) 默认 stop_mihomo 策略下遇到 SANDBOX_ESCAPE，强制查杀脱笼 PID
+            audit_esc = AccountAudit(
+                account_id="acc1",
+                display_name="Acc1",
+                enabled=True,
+                timezone="America/Los_Angeles",
+                language="en-US",
+                mihomo_port=17891,
+                mihomo_running=True,
+                mihomo_pid=999999,
+                expected_ip="203.0.113.11",
+                last_check=None,
+                sandbox_escape_pids=[55555],
+            )
+            with patch("claude_iso.monitor.terminate_pid", return_value=True) as m_kill:
+                ev = enforce_kill_switch(acc1, audit_esc, app_cfg.global_cfg, store)
+            self.assertIsNotNone(ev)
+            assert ev is not None
+            self.assertEqual(ev.trigger, "SANDBOX_ESCAPE")
+            self.assertEqual(ev.action, "kill_leaking_pids+stop_mihomo")
+            self.assertEqual(ev.killed_pids, (55555,))
+            m_kill.assert_any_call(55555, include_tree=True)
+
 
 if __name__ == "__main__":
     unittest.main()
