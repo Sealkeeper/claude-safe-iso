@@ -83,6 +83,7 @@ from .utils import (
     PROJECT_ROOT,
     LauncherError,
     StateStore,
+    check_claude_region_support,
     detect_local_system_proxy,
     is_windows_tz_matching,
     language_for_country,
@@ -464,6 +465,11 @@ class DesktopBridge(QObject):
                     "claude_code": acc.claude_code,
                     "secrets": acc_secrets,
                     "last_check": chk,
+                    "guard_stats": self.state_store.get_guard_stats(acc.account_id),
+                    "claude_region": check_claude_region_support(
+                        (chk.get("loc") if isinstance(chk, dict) and chk.get("loc") else None)
+                        or acc.expected_country
+                    ),
                     "kill_events": st.get("kill_events") or [],
                     "archives": list_profile_archives(acc.account_id, g),
                     "tz_status": check_timezone_status(
@@ -1075,9 +1081,24 @@ class DesktopBridge(QObject):
             return
 
         if action == "open_egress_observatory":
-            observatory_url = "https://blackslience-reaper.github.io/egress-observatory/"
+            site_key = str(req.get("site") or "egress").strip().lower()
+            st_cur = self.state_store.load(acc.account_id)
+            chk_cur = st_cur.get("last_check") if isinstance(st_cur.get("last_check"), dict) else {}
+            cur_ip = str(chk_cur.get("actual_ip") or (acc.expected_exit_ips[0] if acc.expected_exit_ips else "")).strip()
+            if site_key == "ip_net_coffee":
+                target_url = "https://ip.net.coffee/claude/"
+                site_label = "ip.net.coffee (Claude 专项检测)"
+            elif site_key == "scamalytics":
+                if cur_ip and "CHANGE_ME" not in cur_ip and cur_ip != "1.2.3.4":
+                    target_url = f"https://scamalytics.com/ip/{cur_ip}"
+                else:
+                    target_url = "https://scamalytics.com/ip"
+                site_label = "Scamalytics (IP 欺诈分查询)"
+            else:
+                target_url = "https://blackslience-reaper.github.io/egress-observatory/"
+                site_label = "Egress Observatory (综合测漏)"
             browser_kind_obs = str(req.get("browser_kind") or "").strip().lower() or None
-            self._emit_log("INFO", f"[{acc.account_id}] 正在通过隔离通道拉起浏览器打开出口测漏页...")
+            self._emit_log("INFO", f"[{acc.account_id}] 正在通过隔离通道拉起浏览器打开 {site_label}...")
 
             def _job_obs() -> dict[str, Any]:
                 eff_acc = self._auto_reassign_busy_port_if_needed(acc)
@@ -1086,24 +1107,136 @@ class DesktopBridge(QObject):
                     eff_acc,
                     self.app_cfg.global_cfg,
                     browser_kind=browser_kind_obs,
-                    url_override=observatory_url,
+                    url_override=target_url,
                     app_mode=False,
                 )
                 rec = execute_launch(eff_acc, sp, self.state_store)
-                return {"kind": sp.kind, "pid": rec.get("pid"), "port": eff_acc.mihomo_port}
+                return {
+                    "kind": sp.kind,
+                    "pid": rec.get("pid"),
+                    "port": eff_acc.mihomo_port,
+                    "label": site_label,
+                    "url": target_url,
+                }
 
             def _done_obs(info: dict[str, Any]) -> None:
                 msg = (
                     f"[{acc.account_id}] 已在隔离 {info['kind']} (代理 :{info['port']}, PID {info['pid']}) "
-                    f"中打开出口检测站：{observatory_url}"
+                    f"中打开 {info['label']}：{info['url']}"
                 )
                 self._emit_log("PASS", msg)
-                _finish(True, "已在隔离浏览器打开 Egress Observatory 检测页")
+                _finish(True, f"已在隔离浏览器打开 {info['label']}")
 
             self._run_async(
                 _job_obs,
                 _done_obs,
                 lambda err: (self._emit_log("ERROR", f"[{acc.account_id}] 打开检测站失败：{err}"), _finish(False, err)),
+            )
+            return
+
+        if action == "export_diagnostics":
+            self._emit_log("INFO", f"[{acc.account_id}] 正在生成脱敏诊断包（自动移除所有密码与密钥）...")
+
+            def _job_diag() -> dict[str, Any]:
+                import zipfile
+                from datetime import datetime as _dt
+
+                diag_dir = self.app_cfg.global_cfg.runtime_dir / "diagnostics"
+                diag_dir.mkdir(parents=True, exist_ok=True)
+                stamp = _dt.now().strftime("%Y%m%d-%H%M%S")
+                zip_path = diag_dir / f"claude-safe-diag-{acc.account_id}-{stamp}.zip"
+
+                # 收集待脱敏的真实密钥字符串，确保日志中也不会意外泄漏
+                sec_vals = [v for v in self._read_secrets_map_cached().values() if v and len(v) >= 4]
+
+                def _scrub(text: str) -> str:
+                    out = text
+                    for sv in sec_vals:
+                        out = out.replace(sv, "********")
+                    return out
+
+                # 1) 脱敏 Mihomo 配置预览
+                m_cfg = build_mihomo_config(acc, self.app_cfg.global_cfg, controller_secret="<REDACTED>")
+                for node in m_cfg.get("proxies", []):
+                    for k in ("password", "uuid", "username", "token", "private-key", "obfs-password"):
+                        if node.get(k):
+                            node[k] = "********"
+                mihomo_yaml = yaml.safe_dump(m_cfg, sort_keys=False, allow_unicode=True)
+
+                # 2) Sandboxie 规则
+                sb_ini = render_sandboxie_section(acc, self.app_cfg.global_cfg)
+
+                # 3) 脱敏汇总 JSON
+                st_cur = self.state_store.load(acc.account_id)
+                st_safe = {
+                    "account_id": acc.account_id,
+                    "mihomo_port": acc.mihomo_port,
+                    "controller_port": acc.controller_port,
+                    "cdp_port": acc.cdp_port,
+                    "use_relay": acc.use_relay,
+                    "timezone": acc.timezone,
+                    "language": acc.language,
+                    "expected_exit_ip": acc.expected_exit_ip_display,
+                    "expected_country": acc.expected_country,
+                    "strict_ip_lock": acc.strict_ip_lock,
+                    "sandbox_mode": acc.sandbox_mode,
+                    "sandbox_name": acc.sandbox_name,
+                    "last_check": st_cur.get("last_check"),
+                    "guard_stats": self.state_store.get_guard_stats(acc.account_id),
+                    "kill_events": st_cur.get("kill_events") or [],
+                    "apps": st_cur.get("apps") or [],
+                }
+                summary = {
+                    "exported_at": now_iso(),
+                    "version": __version__,
+                    "note": "本诊断包已自动移除全部代理密码、UUID、Token 与控制器密钥。",
+                    "detected": self._detect_binaries(force=False),
+                    "account": st_safe,
+                    "audit": _audit_to_dict(self._audits_by_id[acc.account_id])
+                    if acc.account_id in self._audits_by_id
+                    else None,
+                }
+
+                # 4) 日志尾部（脱敏）
+                log_dir = self.app_cfg.global_cfg.runtime_dir / "logs"
+                m_log_file = log_dir / f"mihomo-{acc.account_id}.log"
+                ui_log_file = log_dir / "ui-console.log"
+                m_log_txt = ""
+                if m_log_file.is_file():
+                    m_log_txt = _scrub(
+                        "\n".join(m_log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-300:])
+                    )
+                ui_log_txt = ""
+                if ui_log_file.is_file():
+                    ui_log_txt = _scrub(
+                        "\n".join(ui_log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-200:])
+                    )
+
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("summary.json", _scrub(json.dumps(summary, ensure_ascii=False, indent=2)))
+                    zf.writestr("mihomo-config-redacted.yaml", _scrub(mihomo_yaml))
+                    zf.writestr("sandboxie-rules.ini", _scrub(sb_ini))
+                    if m_log_txt:
+                        zf.writestr(f"mihomo-{acc.account_id}.log", m_log_txt)
+                    if ui_log_txt:
+                        zf.writestr("ui-console.log", ui_log_txt)
+
+                if os.name == "nt":
+                    try:
+                        subprocess.Popen(["explorer", f"/select,{zip_path}"])
+                    except OSError:
+                        pass
+                return {"path": str(zip_path), "name": zip_path.name}
+
+            def _done_diag(info: dict[str, Any]) -> None:
+                msg = f"已导出脱敏诊断包：{info['name']}（不含任何密码）"
+                self._emit_log("PASS", f"[{acc.account_id}] {msg} -> {info['path']}")
+                _finish(True, msg, detail=info)
+
+            self._run_async(
+                _job_diag,
+                _done_diag,
+                lambda err: (self._emit_log("ERROR", f"[{acc.account_id}] 导出诊断包失败：{err}"), _finish(False, err)),
             )
             return
 

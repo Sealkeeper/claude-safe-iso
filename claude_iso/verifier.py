@@ -829,4 +829,15 @@ def verify_account_egress(
             if not include_services and not payload.get("services") and prev.get("services"):
                 payload["services"] = prev["services"]
         state_store.set_last_check(account.account_id, payload)
+        ip_drifted = bool(
+            account.strict_ip_lock
+            and not force_skip_lock
+            and actual_ip
+            and actual_ip not in account.expected_exit_ips
+        )
+        state_store.increment_guard_stats(
+            account.account_id,
+            egress_checks=1,
+            ip_drifts=1 if ip_drifted else 0,
+        )
     return result

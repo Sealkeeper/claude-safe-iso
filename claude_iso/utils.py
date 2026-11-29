@@ -97,6 +97,35 @@ class LauncherError(RuntimeError):
     """启动器统一业务异常。"""
 
 
+# Anthropic 官方受限/不支持地区（高危封号禁区）
+CLAUDE_BLOCKED_COUNTRIES: set[str] = {
+    "CN", "HK", "MO", "RU", "BY", "KP", "IR", "SY", "CU", "AF", "VE",
+}
+
+# Anthropic 官方支持地区（常见主流出口白名单）
+CLAUDE_SUPPORTED_COUNTRIES: set[str] = {
+    "US", "CA", "GB", "UK", "JP", "SG", "KR", "TW", "AU", "NZ",
+    "DE", "FR", "NL", "CH", "SE", "NO", "FI", "DK", "IE", "ES",
+    "IT", "PT", "AT", "BE", "PL", "CZ", "RO", "GR", "HU", "BG",
+    "HR", "SK", "SI", "LT", "LV", "EE", "LU", "IS", "MT", "CY",
+    "BR", "MX", "AR", "CL", "CO", "PE", "UY", "CR", "PA",
+    "IN", "ID", "MY", "TH", "VN", "PH", "IL", "AE", "SA", "QA",
+    "ZA", "KE", "NG", "EG", "MA", "TR", "UA",
+}
+
+
+def check_claude_region_support(country_code: str | None) -> dict[str, Any]:
+    """判定出口国家/地区是否在 Anthropic / Claude 官方支持范围内。"""
+    code = (country_code or "").strip().upper()
+    if not code or code in ("-", "XX", "T1"):
+        return {"code": "", "supported": None, "label": "待检测"}
+    if code in CLAUDE_BLOCKED_COUNTRIES:
+        return {"code": code, "supported": False, "label": "不支持地区"}
+    if code in CLAUDE_SUPPORTED_COUNTRIES:
+        return {"code": code, "supported": True, "label": "支持地区"}
+    return {"code": code, "supported": True, "label": "待核验地区"}
+
+
 def now_iso() -> str:
     """返回带本地时区的 ISO8601 时间戳。"""
     return datetime.now().astimezone().isoformat(timespec="seconds")
@@ -507,6 +536,57 @@ class StateStore:
         state = self.load(account_id)
         state["kill_events"] = []
         self.save(account_id, state)
+
+    @staticmethod
+    def _empty_guard_bucket() -> dict[str, int]:
+        return {
+            "direct_leaks": 0,
+            "ip_drifts": 0,
+            "egress_checks": 0,
+            "kill_blocks": 0,
+        }
+
+    def get_guard_stats(self, account_id: str) -> dict[str, Any]:
+        """返回该账号今日（按本地日期自动归零）与累计的真实守护统计。"""
+        state = self.load(account_id)
+        raw = state.get("guard_stats") if isinstance(state.get("guard_stats"), dict) else {}
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        total = {**self._empty_guard_bucket(), **(raw.get("total") or {})}
+        if raw.get("today_date") == today_str:
+            today = {**self._empty_guard_bucket(), **(raw.get("today") or {})}
+        else:
+            today = self._empty_guard_bucket()
+        return {
+            "today_date": today_str,
+            "today": {k: int(v or 0) for k, v in today.items()},
+            "total": {k: int(v or 0) for k, v in total.items()},
+        }
+
+    def increment_guard_stats(
+        self,
+        account_id: str,
+        *,
+        direct_leaks: int = 0,
+        ip_drifts: int = 0,
+        egress_checks: int = 0,
+        kill_blocks: int = 0,
+    ) -> dict[str, Any]:
+        """原子累加该账号的今日与累计真实守护统计。"""
+        state = self.load(account_id)
+        stats = self.get_guard_stats(account_id)
+        deltas = {
+            "direct_leaks": int(direct_leaks),
+            "ip_drifts": int(ip_drifts),
+            "egress_checks": int(egress_checks),
+            "kill_blocks": int(kill_blocks),
+        }
+        for key, inc in deltas.items():
+            if inc > 0:
+                stats["today"][key] = int(stats["today"].get(key, 0)) + inc
+                stats["total"][key] = int(stats["total"].get(key, 0)) + inc
+        state["guard_stats"] = stats
+        self.save(account_id, state)
+        return stats
 
     def add_app(self, account_id: str, app_record: dict[str, Any]) -> None:
         state = self.load(account_id)

@@ -1281,6 +1281,26 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertEqual((root / "runtime" / "keep.txt").read_text(encoding="utf-8"), "RUNTIME_KEEP")
             self.assertEqual((root / "config" / "accounts.example.yaml").read_text(encoding="utf-8"), "NEW_TEMPLATE")
 
+    def test_guard_stats_and_claude_region(self) -> None:
+        from claude_iso.utils import StateStore, check_claude_region_support
+
+        self.assertTrue(check_claude_region_support("JP")["supported"])
+        self.assertTrue(check_claude_region_support("US")["supported"])
+        self.assertFalse(check_claude_region_support("CN")["supported"])
+        self.assertFalse(check_claude_region_support("HK")["supported"])
+        self.assertIsNone(check_claude_region_support("")["supported"])
+
+        with tempfile.TemporaryDirectory() as td:
+            st = StateStore(Path(td))
+            s0 = st.get_guard_stats("acc1")
+            self.assertEqual(s0["today"]["egress_checks"], 0)
+            st.increment_guard_stats("acc1", egress_checks=2, ip_drifts=1, kill_blocks=1)
+            s1 = st.get_guard_stats("acc1")
+            self.assertEqual(s1["today"]["egress_checks"], 2)
+            self.assertEqual(s1["total"]["egress_checks"], 2)
+            self.assertEqual(s1["today"]["ip_drifts"], 1)
+            self.assertEqual(s1["total"]["kill_blocks"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

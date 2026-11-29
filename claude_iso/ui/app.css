@@ -720,6 +720,16 @@ html, body {
   min-width: 0;
 }
 
+.metric-tile-clickable {
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.metric-tile-clickable:hover {
+  border-color: rgba(52, 211, 153, 0.42);
+  background: rgba(52, 211, 153, 0.06);
+}
+
 .shield-live-banner {
   margin-top: 14px;
   padding: 9px 13px;
@@ -732,6 +742,30 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.shield-live-banner:hover {
+  border-color: rgba(52, 211, 153, 0.56);
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.2), rgba(52, 211, 153, 0.08));
+}
+
+.shield-live-banner.warn {
+  background: linear-gradient(90deg, rgba(251, 191, 36, 0.13), rgba(251, 191, 36, 0.04));
+  border-color: rgba(251, 191, 36, 0.34);
+  color: #fde68a;
+}
+
+.shield-live-banner.warn:hover {
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.shield-live-banner.bad {
+  background: linear-gradient(90deg, rgba(248, 113, 113, 0.16), rgba(248, 113, 113, 0.05));
+  border-color: rgba(248, 113, 113, 0.44);
+  color: #fecaca;
 }
 
 .shield-live-left {
@@ -739,6 +773,268 @@ html, body {
   align-items: center;
   gap: 8px;
   min-width: 0;
+}
+
+.shield-toggle-chip {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  white-space: nowrap;
+}
+
+.merged-shield-panel {
+  margin-top: 10px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  animation: fadeIn 0.18s ease;
+}
+
+.merged-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  flex-wrap: wrap;
+}
+
+.merged-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.merged-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.inline-kpi-strip {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.inline-kpi {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.inline-kpi strong {
+  font-size: 13.5px;
+  font-family: "Cascadia Code", "Consolas", monospace;
+  font-weight: 800;
+}
+
+.inline-kpi strong.ok { color: var(--ok); }
+.inline-kpi strong.bad { color: var(--bad); }
+.inline-kpi strong.warn { color: var(--warn); }
+.inline-kpi strong.white { color: var(--text-primary); }
+.inline-kpi strong.blue { color: var(--blue); }
+
+.mini-seg {
+  display: inline-flex;
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.mini-seg-btn {
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  color: var(--text-muted);
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.mini-seg-btn.active {
+  background: rgba(255, 255, 255, 0.13);
+  color: var(--text-primary);
+}
+
+.shield-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+}
+
+@media (max-width: 1120px) {
+  .shield-matrix {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.shield-item {
+  min-width: 0;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--ok);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.split-btn-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right-color: rgba(255, 255, 255, 0.08);
+}
+
+.split-caret {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  padding: 8px 9px;
+  border-left: none;
+}
+
+.verify-dropdown {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  width: 326px;
+  background: #23211e;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  padding: 6px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.verify-rec {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.verify-opt {
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: background 0.14s ease;
+}
+
+.verify-opt:hover {
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.verify-opt strong {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.verify-opt span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.info-link {
+  color: var(--blue);
+}
+
+.info-link:hover {
+  color: #93c5fd;
+}
+
+.disclaimer-foot {
+  margin-top: 14px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+.shield-item.warn {
+  border-left-color: var(--warn);
+}
+
+.shield-item.bad {
+  border-left-color: var(--bad);
+  background: rgba(248, 113, 113, 0.07);
+}
+
+.shield-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.shield-item-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shield-item-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.shield-item.warn .shield-item-badge {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.shield-item.bad .shield-item-badge {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+.shield-item-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 
 .setup-guide {

@@ -88,7 +88,7 @@
                 </div>
               </div>
               <div class="hero-actions" id="heroActions">
-                <button class="btn btn-primary" id="btnHeroPrimary">开启通道并体检</button>
+                <button class="btn btn-primary" id="btnHeroPrimary">开启隔离通道</button>
                 <button class="btn btn-subtle" id="btnHeroRestart" title="重启独立代理通道">重启</button>
                 <button class="btn btn-danger-soft hidden" id="btnHeroStop" title="停止此账号通道">停止通道</button>
               </div>
@@ -106,21 +106,27 @@
               <div class="metric-tile">
                 <div class="metric-label">Claude 访问</div>
                 <div class="metric-value" id="metricClaude">-</div>
-                <div class="metric-sub" id="metricClaudeSub">点击「网络体检」测速</div>
+                <div class="metric-sub" id="metricClaudeSub">点击「核验通道」测速</div>
               </div>
-              <div class="metric-tile">
-                <div class="metric-label">隐私防漏</div>
+              <div class="metric-tile metric-tile-clickable" id="metricLeakTile" title="点击展开/收起六重安全隔离实测明细">
+                <div class="metric-label metric-label-row">
+                  <span>六重隔离防护</span>
+                  <span class="card-meta" id="metricLeakBadge">实测</span>
+                </div>
                 <div class="metric-value" id="metricLeak">安全无泄露</div>
                 <div class="metric-sub" id="metricLeakSub">DNS 与本地网络已隔离</div>
               </div>
             </div>
 
-            <div class="shield-live-banner hidden" id="shieldLiveBanner">
+            <div class="shield-live-banner hidden" id="shieldLiveBanner" role="button" tabindex="0" title="点击展开/收起六重安全隔离实测矩阵">
               <div class="shield-live-left">
-                <span class="status-dot running"></span>
+                <span class="status-dot running" id="shieldLiveDot"></span>
                 <span id="shieldLiveText"></span>
               </div>
+              <span class="shield-toggle-chip" id="shieldToggleLabel">查看 6 重隔离明细 ▾</span>
             </div>
+
+            <div class="merged-shield-panel hidden" id="shieldMatrix"></div>
 
             <div class="setup-guide hidden" id="setupGuideBar">
               <div class="setup-guide-left">
@@ -154,14 +160,27 @@
                 </div>
                 <div class="card-title-wrap">
                   <div class="card-title">Claude 网页独立窗 <span class="tag-recommend">推荐</span></div>
-                  <div class="card-sub">独立登录不串号 · 免改电脑设置 · 启动前可先检测 IP 与防漏</div>
+                  <div class="card-sub">独立登录不串号 · 免改电脑设置 · 绿灯通过即可直接启动</div>
                 </div>
                 <span class="live-chip hidden" id="chipBrowser">运行中</span>
               </div>
               <div class="card-footer">
                 <div class="quick-action-group">
                   <button class="btn btn-primary" id="btnLaunchWebapp">启动独立窗</button>
-                  <button class="btn btn-secondary" id="btnOpenObservatory" title="使用当前隔离浏览器打开出口测漏站，实测真实 IP 纯净度、DNS、WebRTC 与时区">检测 IP 与防漏</button>
+                  <div class="split-btn-wrap" id="verifyMenuWrap">
+                    <button type="button" class="btn btn-secondary split-main" id="btnOpenObservatory" title="可选：在隔离浏览器中打开第三方检测站眼见为实">第三方复验</button>
+                    <button type="button" class="btn btn-secondary split-caret" id="btnVerifyMenuToggle" title="选择第三方复验网站">▾</button>
+                    <div class="verify-dropdown hidden" id="verifyDropdown">
+                      <button type="button" class="verify-opt" data-verify-site="egress">
+                        <strong>Egress 综合打分站 <span class="verify-rec">推荐</span></strong>
+                        <span>综合打分制 · 建议 ≥ 70 分（B 级以上），无 WebRTC / 时区红字</span>
+                      </button>
+                      <button type="button" class="verify-opt" data-verify-site="ip_net_coffee">
+                        <strong>Claude 专项体检 (ip.net.coffee)</strong>
+                        <span>逐项核验制 · 信任分 ≥ 70，支持地区、安全项与防漏全绿即可</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
                 <div class="seg-control" id="webappBrowserSeg" title="选择独立窗与检测使用的浏览器内核">
                   <button type="button" class="seg-btn active" data-bkind="chrome">Chrome</button>
@@ -197,7 +216,7 @@
                 </div>
                 <div class="card-title-wrap">
                   <div class="card-title">账号维护与诊断</div>
-                  <div class="card-sub">查看隔离启动参数、清理洗白当前账号环境，或停止当前通道</div>
+                  <div class="card-sub">查看隔离启动参数、一键导出脱敏诊断包（不含密码）、洗白换机或停止通道</div>
                 </div>
                 <div class="card-links">
                   <button class="btn-link" id="btnPreviewDryRun">启动命令</button>
@@ -206,6 +225,8 @@
                   <span class="dot-sep">·</span>
                   <button class="btn-link" id="btnPreviewSandboxie">沙盒规则</button>
                   <span class="dot-sep">·</span>
+                  <button class="btn-link info-link" id="btnExportDiag" title="打包配置/日志/巡检记录为 zip，自动剔除全部密码与密钥">导出诊断包</button>
+                  <span class="dot-sep">·</span>
                   <button class="btn-link warn-link" id="btnResetProfile">洗白换机</button>
                   <span class="dot-sep">·</span>
                   <button class="btn-link danger-link" id="btnStopAccount">停止</button>
@@ -213,6 +234,8 @@
               </div>
             </div>
           </div>
+
+          <div class="disclaimer-foot">本工具负责网络出口、内核沙盒、时区与防串号隔离；账号安全仍受节点质量、支付方式与使用行为影响。</div>
         </section>
 
         <!-- 视图 2：安全监控 -->

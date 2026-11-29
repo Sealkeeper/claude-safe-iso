@@ -764,6 +764,11 @@ def enforce_kill_switch(
     if not dry_run:
         ev_dict = event.to_dict()
         state_store.append_kill_event(account.account_id, ev_dict)
+        state_store.increment_guard_stats(
+            account.account_id,
+            direct_leaks=1 if trigger == "CRITICAL_LEAK" else 0,
+            kill_blocks=1,
+        )
         audit.kill_events.insert(0, ev_dict)
         audit.last_kill_event = ev_dict
     return event

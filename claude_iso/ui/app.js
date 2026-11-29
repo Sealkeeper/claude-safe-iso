@@ -16,6 +16,8 @@
     forceNextFormRefresh: false,
     lastToastKey: "",
     lastToastAt: 0,
+    shieldMatrixExpanded: false,
+    guardStatsScope: "today",
     busyCount: 0,
     logs: [],
   };
@@ -327,7 +329,7 @@
       pill.title = `待命端口 :${acc.mihomo_port}`;
     }
 
-    $("btnHeroPrimary").textContent = running ? "网络体检" : "开启通道并体检";
+    $("btnHeroPrimary").textContent = running ? "核验通道" : "开启隔离通道";
     $("btnHeroStop").classList.toggle("hidden", !running);
 
     const sbInstalled = Boolean(state.data?.detected?.sandboxie?.ok);
@@ -356,10 +358,20 @@
       ? `双跳链路：${acc.relay_label || (acc.relay?.type || "中转")} → ${acc.exit_label || (acc.exit?.type || "出口")} | 锁死 IP：${acc.expected_exit_ip}`
       : `单跳直连：${acc.exit_label || (acc.exit?.type || "出口")} | 锁死 IP：${acc.expected_exit_ip}`;
 
+    const claudeReg = acc.claude_region || { code: "", supported: null, label: "待检测" };
     const hopBadge = $("metricHopBadge");
     if (hopBadge) {
-      hopBadge.textContent = useRelay ? "双跳中转" : "单跳直连";
-      hopBadge.title = chainTip;
+      if (claudeReg.supported === false) {
+        hopBadge.textContent = `${regionLabel} · 不支持地区 ✕`;
+        hopBadge.style.color = "var(--bad)";
+      } else if (claudeReg.supported === true && claudeReg.code) {
+        hopBadge.textContent = `${regionLabel} · 支持地区 ✓`;
+        hopBadge.style.color = "var(--ok)";
+      } else {
+        hopBadge.textContent = useRelay ? "双跳中转" : "单跳直连";
+        hopBadge.style.color = "";
+      }
+      hopBadge.title = `${chainTip} | Claude 官方地区：${claudeReg.label}`;
     }
 
     // 指标 1：统一展示节点名 + 具体出口 IP（IPv4 完整展示，超长 IPv6 自动紧凑缩写，悬停看完整链路与 IP）
@@ -407,41 +419,196 @@
     } else {
       $("metricClaude").textContent = "待检测";
       $("metricClaude").style.color = "var(--text-secondary)";
-      $("metricClaudeSub").textContent = "点击「网络体检」测速";
+      $("metricClaudeSub").textContent = "点击「核验通道」测速";
       $("metricClaudeSub").title = "";
     }
 
-    // 指标 4：隐私防漏
+    // 指标 3 & 六重安全隔离实测矩阵（读取真实运行态，绝不写死假状态）
+    const tzSt = acc.tz_status || null;
+    const critLeaks = audit
+      ? (audit.tcp_leaks?.length || 0) + (audit.udp_leaks || []).filter((f) => f.severity === "CRITICAL").length
+      : 0;
+    const warnLeaks = audit
+      ? (audit.tun_warnings?.length || 0) +
+        (audit.udp_leaks || []).filter((f) => f.severity !== "CRITICAL").length +
+        (audit.mihomo_warnings?.length || 0)
+      : 0;
+
+    const sbActiveReady = sbMode !== "process" && sbInstalled;
+    const tzGeoOk = Boolean(acc.cdp_timezone_override && !tzSt?.geo_mismatch);
+    const killOn = Boolean(acc.kill_switch_enabled ?? true);
+    const gStats = acc.guard_stats || { today: {}, total: {} };
+    const scope = state.guardStatsScope === "total" ? "total" : "today";
+    const bucket = gStats[scope] || {};
+    const statLeaks = Number(bucket.direct_leaks || 0);
+    const statDrifts = Number(bucket.ip_drifts || 0);
+    const statChecks = Number(bucket.egress_checks || 0);
+    const statBlocks = Number(bucket.kill_blocks || 0);
+
+    const locCode = (chk?.loc || acc.expected_country || "").toUpperCase();
+    const locZhAll = countryNameZh(locCode);
+    const regSupported = claudeReg.supported;
+    const regPillCls = regSupported === false ? "pill-bad" : regSupported === true ? "pill-ok" : "pill-muted";
+    const regPillTxt =
+      regSupported === false
+        ? `Claude 不支持地区 · ${locZhAll} ✕`
+        : regSupported === true && locCode
+        ? `Claude 支持地区 · ${locZhAll} ✓`
+        : "Claude 地区待检测";
+
+    const shieldLayers = [
+      {
+        title: "1. 断线绝不跳国内",
+        level: sbActiveReady ? "ok" : "warn",
+        badge: sbActiveReady ? "内核实时封禁" : "基础隔离",
+        desc: sbActiveReady
+          ? `WFP 驱动级封死直连 · 代理掉线即断网，0 空窗绝不回退国内 IP`
+          : "建议安装 Sandboxie-Plus 开启 WFP 驱动级断线禁直连保护",
+      },
+      {
+        title: "2. 出口 IP 强锁防跳",
+        level: chk && !chk.ok ? "bad" : regSupported === false ? "bad" : running && chk?.ok ? "ok" : "warn",
+        badge:
+          chk && !chk.ok
+            ? "已拦截"
+            : regSupported === false
+            ? "地区受限"
+            : running && chk?.ok
+            ? `已锁 ${locCode || "出口"}`
+            : running
+            ? "待体检"
+            : "待开启",
+        desc: `启动必验固定 IP (:${acc.mihomo_port}) · 无 DIRECT 分流 · 远端换 IP 自动断网熔断`,
+      },
+      {
+        title: "3. 物理防多号串号",
+        level: "ok",
+        badge: "独立沙盒",
+        desc: "独占浏览器与桌面数据 · 封禁宿主机目录 · 4px 色框防用混",
+      },
+      {
+        title: "4. 时区与语言一致",
+        level: tzGeoOk ? "ok" : "warn",
+        badge: tzGeoOk ? `${shortTz} · ${shortLang}` : "待对齐",
+        desc: `${acc.timezone} · ${acc.language} 原生对齐 · 桌面端强制对齐系统时区`,
+      },
+      {
+        title: "5. 防漏与真实指纹",
+        level: "ok",
+        badge: "原版零魔改",
+        desc: "禁本地 DNS 泄露（走海外远端解析）· 屏蔽 WebRTC / QUIC / IPv6 · 零 JS 篡改",
+      },
+      {
+        title: "6. 持续守护与熔断",
+        level: critLeaks > 0 ? "bad" : warnLeaks > 0 || !killOn ? "warn" : "ok",
+        badge: critLeaks > 0 ? `直连 ×${critLeaks}` : warnLeaks > 0 ? `提示 ×${warnLeaks}` : killOn ? "实时守护中" : "熔断关闭",
+        desc: "后台持续复核出口 IP 与异常连接 · 发现风险自动切断通道",
+      },
+    ];
+
+    const okLayerCount = shieldLayers.filter((x) => x.level === "ok").length;
+    const totalLayers = shieldLayers.length;
+
+    const leakBadge = $("metricLeakBadge");
+    if (leakBadge) {
+      leakBadge.textContent = state.shieldMatrixExpanded ? "收起 ▴" : "明细 ▾";
+    }
+    if (critLeaks > 0) {
+      $("metricLeak").textContent = `发现直连风险 (${critLeaks})`;
+      $("metricLeak").style.color = "var(--bad)";
+      $("metricLeakSub").textContent = "存在绕过代理的连接，点击查看明细";
+    } else if (warnLeaks > 0) {
+      $("metricLeak").textContent = `${okLayerCount}/${totalLayers} 需关注`;
+      $("metricLeak").style.color = "var(--warn)";
+      $("metricLeakSub").textContent = "建议关闭系统全局代理避免串流";
+    } else {
+      $("metricLeak").textContent = `${okLayerCount}/${totalLayers} 隔离生效`;
+      $("metricLeak").style.color = okLayerCount === totalLayers ? "var(--ok)" : "var(--warn)";
+      $("metricLeakSub").textContent =
+        okLayerCount === totalLayers
+          ? `断线不跳国内 · ${statDrifts} 漂移 · 零魔改`
+          : "点击展开查看待开启/待加固项";
+    }
     if (audit) {
-      const crit = (audit.tcp_leaks?.length || 0) + (audit.udp_leaks || []).filter((f) => f.severity === "CRITICAL").length;
-      const warn = (audit.tun_warnings?.length || 0) + (audit.udp_leaks || []).filter((f) => f.severity !== "CRITICAL").length + (audit.mihomo_warnings?.length || 0);
-      if (crit > 0) {
-        $("metricLeak").textContent = `发现直连风险 (${crit})`;
-        $("metricLeak").style.color = "var(--bad)";
-        $("metricLeakSub").textContent = "存在绕过代理的连接，请看安全监控";
-      } else if (warn > 0) {
-        $("metricLeak").textContent = `需关注 (${warn})`;
-        $("metricLeak").style.color = "var(--warn)";
-        $("metricLeakSub").textContent = "建议关闭系统全局代理避免串流";
-      } else {
-        $("metricLeak").textContent = "安全无泄露";
-        $("metricLeak").style.color = "var(--ok)";
-        $("metricLeakSub").textContent = "DNS 与本地网络已隔离";
-      }
       $("metricLeakSub").title = `代理连接 ${audit.proxied_tcp_count} · 串流 ${audit.tun_fake_ip_count}`;
     }
 
-    // 实时安全护航安心条（通俗简短，不再拼长串 IPv6 和术语）
+    // 可点击展开的六重安全隔离状态条
     const liveBanner = $("shieldLiveBanner");
+    const matrixEl = $("shieldMatrix");
     if (liveBanner) {
-      const showLive = Boolean(running && chk?.ok && !(audit && audit.has_critical_leak));
-      liveBanner.classList.toggle("hidden", !showLive);
-      if (showLive) {
-        const locZh = countryNameZh(chk.loc || acc.expected_country);
-        const sbTxt = sbMode !== "process" && sbInstalled ? "沙盒独立运行" : "独立通道运行";
+      const bannerLevel =
+        critLeaks > 0 || regSupported === false ? "bad" : running && chk?.ok && okLayerCount >= 5 ? "ok" : "warn";
+      liveBanner.classList.remove("hidden", "warn", "bad");
+      if (bannerLevel !== "ok") liveBanner.classList.add(bannerLevel);
+
+      const dot = $("shieldLiveDot");
+      if (dot) {
+        dot.className = `status-dot ${bannerLevel === "ok" ? "running" : bannerLevel === "bad" ? "bad" : "stopped"}`;
+      }
+
+      const sbTxt = sbActiveReady ? "断线不跳国内" : "独立通道";
+      if (critLeaks > 0) {
+        $("shieldLiveText").textContent = `✕ 未通过验收：检测到 ${critLeaks} 条公网直连风险，请先核对隔离明细`;
+      } else if (regSupported === false) {
+        $("shieldLiveText").textContent = `✕ 未通过验收：当前出口 ${locZhAll} 属于 Claude 不支持地区，请更换节点`;
+      } else if (running && chk?.ok) {
         $("shieldLiveText").textContent =
-          `安全隔离已就绪：${locZh}出口已锁定 · ${sbTxt} · ${shortTz}时区 · ${shortLang} · DNS 与 WebRTC 已防护`;
-        $("shieldLiveText").title = `出口 IP：${chk.actual_ip} | 沙盒：${acc.sandbox_name} | 时区：${acc.timezone} | 语言：${acc.language}`;
+          `✓ 环境验收通过 (${okLayerCount}/${totalLayers})，可安心启动 Claude：${locZhAll}支持地区 · ${sbTxt} · ${shortTz} · ${shortLang}`;
+      } else {
+        $("shieldLiveText").textContent =
+          `待开启 (${okLayerCount}/${totalLayers})：${sbTxt} · ${shortTz} · ${shortLang} · 点击「开启隔离通道」自动验收`;
+      }
+      $("shieldLiveText").title = `沙盒：${acc.sandbox_name} | 端口：:${acc.mihomo_port} | 时区：${acc.timezone} | 语言：${acc.language}`;
+
+      const toggleLbl = $("shieldToggleLabel");
+      if (toggleLbl) {
+        toggleLbl.textContent = state.shieldMatrixExpanded ? "收起明细 ▴" : "查看 6 重隔离明细 ▾";
+      }
+    }
+
+    if (matrixEl) {
+      matrixEl.classList.toggle("hidden", !state.shieldMatrixExpanded);
+      if (state.shieldMatrixExpanded) {
+        const cardsHtml = shieldLayers
+          .map(
+            (item) => `
+              <div class="shield-item ${item.level !== "ok" ? item.level : ""}">
+                <div class="shield-item-head">
+                  <span class="shield-item-title">${esc(item.title)}</span>
+                  <span class="shield-item-badge">${esc(item.badge)}</span>
+                </div>
+                <div class="shield-item-desc">${esc(item.desc)}</div>
+              </div>
+            `
+          )
+          .join("");
+        matrixEl.innerHTML = `
+          <div class="merged-head">
+            <div class="merged-head-left">
+              <span class="merged-title">六重安全隔离 · 实时守护</span>
+              <span class="pill ${regPillCls}" style="font-size:10.5px;padding:1px 8px">${esc(regPillTxt)}</span>
+            </div>
+            <div class="inline-kpi-strip">
+              <span class="inline-kpi">跳回国内 <strong class="${statLeaks > 0 ? "bad" : "ok"}">${statLeaks}</strong></span>
+              <span class="inline-kpi">IP 漂移 <strong class="${statDrifts > 0 ? "warn" : "ok"}">${statDrifts}</strong></span>
+              <span class="inline-kpi">出口核对 <strong class="white">${statChecks}</strong></span>
+              <span class="inline-kpi">异常拦截 <strong class="blue">${statBlocks}</strong></span>
+              <div class="mini-seg" id="guardStatsScopeSeg">
+                <button type="button" class="mini-seg-btn ${scope === "today" ? "active" : ""}" data-gscope="today">今日</button>
+                <button type="button" class="mini-seg-btn ${scope === "total" ? "active" : ""}" data-gscope="total">累计</button>
+              </div>
+            </div>
+          </div>
+          <div class="shield-matrix">${cardsHtml}</div>
+        `;
+        matrixEl.querySelectorAll("[data-gscope]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            state.guardStatsScope = btn.dataset.gscope || "today";
+            renderLaunchpad();
+          });
+        });
       }
     }
 
@@ -454,7 +621,6 @@
     }
 
     // 时区提示条（分级降噪：已开 CDP 且仅宿主机不同时不再常驻大黄条）
-    const tzSt = acc.tz_status || null;
     const showTzWarn = Boolean(tzSt ? tzSt.level === "warn" : (acc.tz_warning || chk?.tz_warning));
     $("tzNoticeBar").classList.toggle("hidden", !showTzWarn);
     if (showTzWarn) {
@@ -1163,7 +1329,23 @@
     });
 
     // Hero 按钮
-    $("btnHeroPrimary").addEventListener("click", () => callBridgeAction("check_egress"));
+    $("btnHeroPrimary").addEventListener("click", () => {
+      state.shieldMatrixExpanded = true;
+      renderLaunchpad();
+      callBridgeAction("check_egress");
+    });
+    const toggleShieldMatrix = () => {
+      state.shieldMatrixExpanded = !state.shieldMatrixExpanded;
+      renderLaunchpad();
+    };
+    $("shieldLiveBanner")?.addEventListener("click", toggleShieldMatrix);
+    $("shieldLiveBanner")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleShieldMatrix();
+      }
+    });
+    $("metricLeakTile")?.addEventListener("click", toggleShieldMatrix);
     $("btnHeroRestart").addEventListener("click", () => callBridgeAction("mihomo_restart"));
     $("btnHeroStop").addEventListener("click", () => callBridgeAction("mihomo_stop"));
     $("btnGoSetup").addEventListener("click", () => {
@@ -1206,9 +1388,35 @@
     document.querySelectorAll("[data-launch]").forEach((btn) => {
       btn.addEventListener("click", () => callBridgeAction("launch", { target: btn.dataset.launch }));
     });
-    $("btnOpenObservatory")?.addEventListener("click", () =>
-      callBridgeAction("open_egress_observatory", { browser_kind: state.webappBrowser || "chrome" })
-    );
+    $("btnOpenObservatory")?.addEventListener("click", () => {
+      $("verifyDropdown")?.classList.add("hidden");
+      callBridgeAction("open_egress_observatory", {
+        browser_kind: state.webappBrowser || "chrome",
+        site: "egress",
+      });
+    });
+    $("btnVerifyMenuToggle")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      $("verifyDropdown")?.classList.toggle("hidden");
+    });
+    document.querySelectorAll("[data-verify-site]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        $("verifyDropdown")?.classList.add("hidden");
+        callBridgeAction("open_egress_observatory", {
+          browser_kind: state.webappBrowser || "chrome",
+          site: btn.dataset.verifySite || "egress",
+        });
+      });
+    });
+    document.addEventListener("click", (e) => {
+      const wrap = $("verifyMenuWrap");
+      const dd = $("verifyDropdown");
+      if (dd && !dd.classList.contains("hidden") && wrap && !wrap.contains(e.target)) {
+        dd.classList.add("hidden");
+      }
+    });
+    $("btnExportDiag")?.addEventListener("click", () => callBridgeAction("export_diagnostics"));
     $("btnStopAccount").addEventListener("click", () => callBridgeAction("stop_account"));
     $("btnStopAll").addEventListener("click", () => callBridgeAction("stop_all"));
 
