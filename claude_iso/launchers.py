@@ -11,7 +11,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from .cdp_guard import start_cdp_timezone_guard, stop_cdp_timezone_guard
+from .cdp_guard import (
+    start_cdp_timezone_guard,
+    start_detached_cdp_guard,
+    stop_cdp_timezone_guard,
+)
 from .config import AccountConfig, GlobalConfig
 from .sandboxie import (
     detect_sandboxie,
@@ -47,6 +51,7 @@ class LaunchSpec:
     sandbox_active: bool = False
     sandbox_name: str | None = None
     cdp_port: int | None = None
+    deferred_url: str | None = None
 
 
 def _windows_env_path(var: str, *parts: str) -> Path | None:
@@ -324,11 +329,19 @@ def build_browser_spec(
     start_url = str(
         url_override if url_override is not None else (account.browser.get("start_url") or "https://claude.ai")
     ).strip()
+    deferred_url: str | None = None
+    launch_url = start_url
+    if cdp_port and start_url and start_url.lower().startswith(("http://", "https://")):
+        # 消除首屏时区竞态：先打开 about:blank，待 CDP 时区覆写确认生效后再自动跳转目标页
+        deferred_url = start_url
+        launch_url = "about:blank"
+        notes.append(f"防首屏时区泄露：先以 about:blank 启动，CDP 覆写确认后自动跳转 {deferred_url}")
+
     if app_mode:
         # 独立 Web App 窗口：无地址栏、独立任务栏分组、原生 4K 渲染与低内存
-        cmd.append(f"--app={start_url or 'https://claude.ai'}")
-    elif start_url:
-        cmd.append(start_url)
+        cmd.append(f"--app={launch_url or 'https://claude.ai'}")
+    elif launch_url:
+        cmd.append(launch_url)
 
     final_cmd, sb_active, sb_name, sb_notes = _apply_sandbox_wrapper(
         account,
@@ -353,6 +366,7 @@ def build_browser_spec(
         sandbox_active=sb_active,
         sandbox_name=sb_name,
         cdp_port=cdp_port,
+        deferred_url=deferred_url,
     )
 
 
@@ -673,6 +687,8 @@ def execute_launch(
     account: AccountConfig,
     spec: LaunchSpec,
     state_store: StateStore,
+    *,
+    detach_cdp_guard: bool = False,
 ) -> dict[str, Any]:
     """执行启动规格并将进程/容器状态写入 StateStore。"""
     if spec.interactive:
@@ -721,13 +737,24 @@ def execute_launch(
         else set()
     )
 
+    cdp_guard_pid: int | None = None
     if spec.cdp_port:
-        start_cdp_timezone_guard(
-            account_id=account.account_id,
-            cdp_port=spec.cdp_port,
-            timezone=account.timezone,
-            locale=account.language,
-        )
+        if detach_cdp_guard:
+            cdp_guard_pid = start_detached_cdp_guard(
+                account_id=account.account_id,
+                cdp_port=spec.cdp_port,
+                timezone=account.timezone,
+                locale=account.language,
+                deferred_url=spec.deferred_url,
+            )
+        else:
+            start_cdp_timezone_guard(
+                account_id=account.account_id,
+                cdp_port=spec.cdp_port,
+                timezone=account.timezone,
+                locale=account.language,
+                deferred_url=spec.deferred_url,
+            )
 
     try:
         proc = subprocess.Popen(
@@ -741,6 +768,8 @@ def execute_launch(
     except Exception:
         if spec.cdp_port:
             stop_cdp_timezone_guard(account.account_id)
+            if cdp_guard_pid:
+                terminate_pid(cdp_guard_pid, include_tree=True)
         raise
 
     sandbox_verified = False
@@ -768,6 +797,8 @@ def execute_launch(
         )
         if not containment["verified"]:
             stop_cdp_timezone_guard(account.account_id)
+            if cdp_guard_pid:
+                terminate_pid(cdp_guard_pid, include_tree=True)
             terminate_pid(proc.pid, include_tree=True)
             if not before_box_pids:
                 terminate_sandboxie_box(spec.sandbox_name, spec.command[0])
@@ -795,6 +826,7 @@ def execute_launch(
         "sandbox_pids": sandbox_pids,
         "reused_existing": reused_existing,
         "cdp_port": spec.cdp_port,
+        "cdp_guard_pid": cdp_guard_pid,
         "started_at": now_iso(),
     }
     state_store.add_app(account.account_id, record)

@@ -35,9 +35,13 @@ def resolve_mihomo_bin(global_cfg: GlobalConfig) -> Path:
         PROJECT_ROOT / "bin" / "mihomo.exe",
         PROJECT_ROOT / "bin" / "mihomo-windows-amd64.exe",
         PROJECT_ROOT / "mihomo.exe",
-        Path(r"D:\software\Claude-Cage\resources\mihomo.exe"),
-        Path(r"D:\software\ClashVerge\verge-mihomo.exe"),
     ]
+    prog = os.environ.get("ProgramFiles")
+    local_app = os.environ.get("LOCALAPPDATA")
+    if prog:
+        fallbacks.append(Path(prog) / "Clash Verge" / "verge-mihomo.exe")
+    if local_app:
+        fallbacks.append(Path(local_app) / "Programs" / "Clash Verge" / "verge-mihomo.exe")
     return resolve_binary(
         configured=global_cfg.mihomo_bin,
         fallback_paths=fallbacks,

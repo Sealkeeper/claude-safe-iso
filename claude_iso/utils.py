@@ -213,6 +213,7 @@ def terminate_pid(pid: int, include_tree: bool = True) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return res.returncode == 0 or not is_pid_running(pid)
 
@@ -306,9 +307,13 @@ def resolve_windows_tz_for_iana(iana_tz: str) -> tuple[str | None, str]:
     return None, iana_tz or ""
 
 
-def is_windows_tz_matching(target_iana: str) -> dict[str, Any]:
-    """校验当前 Windows 系统时区是否与账号目标 IANA 时区一致（用于 Desktop 硬门禁）。"""
-    win_tz, mapped_iana = get_windows_timezone_iana()
+def is_windows_tz_matching(
+    target_iana: str,
+    *,
+    host_tz: tuple[str | None, str | None] | None = None,
+) -> dict[str, Any]:
+    """校验当前 Windows 系统时区是否与账号目标 IANA 时区一致（用于 Desktop 硬门禁，可复用已查系统时区）。"""
+    win_tz, mapped_iana = host_tz if host_tz is not None else get_windows_timezone_iana()
     expected_win_tz, expected_zh = resolve_windows_tz_for_iana(target_iana)
     target_norm = (target_iana or "").strip().lower()
 
@@ -643,9 +648,13 @@ class StateStore:
             "total": {k: int(v or 0) for k, v in total.items()},
         }
 
-    def get_guard_stats(self, account_id: str) -> dict[str, Any]:
-        """返回该账号今日（按本地日期自动归零）与累计的真实守护统计。"""
-        return self._normalize_guard_stats(self.load(account_id))
+    def get_guard_stats(
+        self,
+        account_id: str,
+        state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """返回该账号今日（按本地日期自动归零）与累计的真实守护统计（可复用已加载的 state 免重复读盘）。"""
+        return self._normalize_guard_stats(state if state is not None else self.load(account_id))
 
     def increment_guard_stats(
         self,

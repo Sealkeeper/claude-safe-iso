@@ -318,9 +318,8 @@ def load_config(
         for u in raw_global.get(
             "trace_urls",
             [
-                "https://claude.ai/cdn-cgi/trace",
-                "https://www.cloudflare.com/cdn-cgi/trace",
                 "https://1.1.1.1/cdn-cgi/trace",
+                "https://www.cloudflare.com/cdn-cgi/trace",
             ],
         )
         if str(u).strip()

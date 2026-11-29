@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import http.client
@@ -9,6 +10,8 @@ import json
 import os
 import socket
 import struct
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -275,13 +278,21 @@ def _ws_handshake(
 
 
 class CdpTimezoneGuard:
-    """保持 browser-level CDP 长连接，持续向新建页面/标签注入原生时区与语言。"""
+    """保持 browser-level CDP 长连接，持续向新建页面/标签注入原生时区与语言，并在覆写确认后执行延迟导航。"""
 
-    def __init__(self, account_id: str, cdp_port: int, timezone: str, locale: str) -> None:
+    def __init__(
+        self,
+        account_id: str,
+        cdp_port: int,
+        timezone: str,
+        locale: str,
+        deferred_url: str | None = None,
+    ) -> None:
         self.account_id = account_id
         self.cdp_port = int(cdp_port)
         self.timezone = timezone.strip() or "America/Los_Angeles"
         self.locale = normalize_cdp_locale(locale)
+        self._pending_url: str | None = (deferred_url or "").strip() or None
         self._src_range = cdp_client_port_range(self.cdp_port)
         self._src_cursor = 0
 
@@ -291,12 +302,23 @@ class CdpTimezoneGuard:
         self._sock: socket.socket | None = None
         self.connected = False
         self.applied_sessions: set[str] = set()
+        self.navigated_urls: list[str] = []
         self.last_error: str | None = None
+        self._cmd_methods: dict[int, str] = {}
+        self._attach_cmd_targets: dict[int, tuple[str, str]] = {}
+        self._tz_cmd_targets: dict[int, tuple[str, str, str]] = {}
         self._thread = threading.Thread(
             target=self._run_loop,
             name=f"cdp-tz-{account_id}",
             daemon=True,
         )
+
+    def queue_navigation(self, url: str | None) -> None:
+        cleaned = (url or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._pending_url = cleaned
 
     def start(self) -> None:
         self._thread.start()
@@ -341,10 +363,18 @@ class CdpTimezoneGuard:
         msg: dict[str, Any] = {"id": cid, "method": method, "params": params}
         if session_id:
             msg["sessionId"] = session_id
+        self._cmd_methods[cid] = method
         self._send_frame(sock, json.dumps(msg))
         return cid
 
-    def _apply_to_session(self, sock: socket.socket, session_id: str | None) -> None:
+    def _apply_to_session(
+        self,
+        sock: socket.socket,
+        session_id: str | None,
+        *,
+        target_type: str = "page",
+        target_url: str = "",
+    ) -> None:
         key = session_id or "__browser__"
         if session_id and session_id in self.applied_sessions:
             return
@@ -354,9 +384,14 @@ class CdpTimezoneGuard:
             session_id=session_id,
             base_id=self._next_id(),
         ):
+            cid = int(cmd["id"])
             with self._lock:
-                if cmd["id"] >= self._cmd_id:
-                    self._cmd_id = cmd["id"] + 1
+                if cid >= self._cmd_id:
+                    self._cmd_id = cid + 1
+            method = str(cmd.get("method") or "")
+            self._cmd_methods[cid] = method
+            if method == "Emulation.setTimezoneOverride" and session_id:
+                self._tz_cmd_targets[cid] = (session_id, target_type, target_url)
             self._send_frame(sock, json.dumps(cmd))
         self.applied_sessions.add(key)
 
@@ -375,6 +410,62 @@ class CdpTimezoneGuard:
                 return str(ver["webSocketDebuggerUrl"])
             self._stop_evt.wait(0.12)
         return None
+
+    def _handle_cdp_event(self, sock: socket.socket, event: dict[str, Any], get_targets_id: int) -> None:
+        eid = event.get("id")
+        if isinstance(eid, int) and "error" in event:
+            method = self._cmd_methods.pop(eid, "CDP")
+            self._tz_cmd_targets.pop(eid, None)
+            self._attach_cmd_targets.pop(eid, None)
+            err = event.get("error")
+            err_msg = err.get("message") if isinstance(err, dict) else str(err)
+            self.last_error = f"{method}: {err_msg}"
+            return
+
+        if isinstance(eid, int):
+            self._cmd_methods.pop(eid, None)
+            if eid in self._tz_cmd_targets:
+                sess, ttype, turl = self._tz_cmd_targets.pop(eid)
+                turl_low = turl.strip().lower()
+                if ttype == "page" and (not turl_low or turl_low.startswith("about:blank")):
+                    with self._lock:
+                        go_url = self._pending_url
+                        if go_url:
+                            self._pending_url = None
+                    if go_url:
+                        self._send_cmd(sock, "Page.navigate", {"url": go_url}, session_id=sess)
+                        self.navigated_urls.append(go_url)
+
+        if event.get("method") == "Target.attachedToTarget":
+            params = event.get("params") or {}
+            sess = params.get("sessionId")
+            tinfo = params.get("targetInfo") or {}
+            ttype = str(tinfo.get("type") or "page")
+            turl = str(tinfo.get("url") or "")
+            if isinstance(sess, str) and sess:
+                self._apply_to_session(sock, sess, target_type=ttype, target_url=turl)
+        elif eid == get_targets_id:
+            infos = (event.get("result") or {}).get("targetInfos") or []
+            for info in infos:
+                if not isinstance(info, dict):
+                    continue
+                tid = info.get("targetId")
+                ttype = str(info.get("type") or "")
+                turl = str(info.get("url") or "")
+                if isinstance(tid, str) and ttype in ("page", "iframe", "worker", "service_worker"):
+                    aid = self._send_cmd(
+                        sock,
+                        "Target.attachToTarget",
+                        {"targetId": tid, "flatten": True},
+                    )
+                    self._attach_cmd_targets[aid] = (ttype, turl)
+        else:
+            res_obj = event.get("result")
+            if isinstance(res_obj, dict):
+                sess = res_obj.get("sessionId")
+                if isinstance(sess, str) and sess:
+                    ttype, turl = self._attach_cmd_targets.pop(eid, ("page", "")) if isinstance(eid, int) else ("page", "")
+                    self._apply_to_session(sock, sess, target_type=ttype, target_url=turl)
 
     def _run_loop(self) -> None:
         ws_url = self._wait_browser_ws_url(max_wait_sec=15.0)
@@ -427,31 +518,8 @@ class CdpTimezoneGuard:
                     event = json.loads(payload.decode("utf-8", errors="replace"))
                 except json.JSONDecodeError:
                     continue
-
-                if event.get("method") == "Target.attachedToTarget":
-                    params = event.get("params") or {}
-                    sess = params.get("sessionId")
-                    if isinstance(sess, str) and sess:
-                        self._apply_to_session(sock, sess)
-                elif event.get("id") == get_targets_id:
-                    infos = (event.get("result") or {}).get("targetInfos") or []
-                    for info in infos:
-                        if not isinstance(info, dict):
-                            continue
-                        tid = info.get("targetId")
-                        ttype = str(info.get("type") or "")
-                        if isinstance(tid, str) and ttype in ("page", "iframe", "worker", "service_worker"):
-                            self._send_cmd(
-                                sock,
-                                "Target.attachToTarget",
-                                {"targetId": tid, "flatten": True},
-                            )
-                else:
-                    res_obj = event.get("result")
-                    if isinstance(res_obj, dict):
-                        sess = res_obj.get("sessionId")
-                        if isinstance(sess, str) and sess:
-                            self._apply_to_session(sock, sess)
+                if isinstance(event, dict):
+                    self._handle_cdp_event(sock, event, get_targets_id)
         except Exception as exc:  # noqa: BLE001
             if not self._stop_evt.is_set():
                 self.last_error = str(exc)
@@ -475,6 +543,7 @@ def start_cdp_timezone_guard(
     cdp_port: int,
     timezone: str,
     locale: str,
+    deferred_url: str | None = None,
 ) -> dict[str, Any]:
     """启动或复用指定账号的 CDP 时区/语言守护线程（参数不变且存活时无缝复用，避免新开标签时断连空窗）。"""
     tz_clean = timezone.strip() or "America/Los_Angeles"
@@ -489,16 +558,74 @@ def start_cdp_timezone_guard(
             and existing.timezone == tz_clean
             and existing.locale == loc_clean
         ):
+            if deferred_url:
+                existing.queue_navigation(deferred_url)
             return existing.status()
         old = _GUARDS.pop(account_id, None)
     if old is not None:
         old.stop()
 
-    guard = CdpTimezoneGuard(account_id, cdp_port, tz_clean, loc_clean)
+    guard = CdpTimezoneGuard(
+        account_id,
+        cdp_port,
+        tz_clean,
+        loc_clean,
+        deferred_url=deferred_url,
+    )
     with _GUARDS_LOCK:
         _GUARDS[account_id] = guard
     guard.start()
     return guard.status()
+
+
+def start_detached_cdp_guard(
+    account_id: str,
+    cdp_port: int,
+    timezone: str,
+    locale: str,
+    deferred_url: str | None = None,
+) -> int | None:
+    """以脱离父进程生命周期的独立后台进程启动 CDP 时区守护（供 CLI 模式退出后持续维持时区覆写）。"""
+    if getattr(sys, "frozen", False):
+        start_cdp_timezone_guard(
+            account_id=account_id,
+            cdp_port=cdp_port,
+            timezone=timezone,
+            locale=locale,
+            deferred_url=deferred_url,
+        )
+        return None
+    cmd = [
+        sys.executable,
+        "-m",
+        "claude_iso.cdp_guard",
+        "--account",
+        str(account_id),
+        "--cdp-port",
+        str(int(cdp_port)),
+        "--timezone",
+        timezone.strip() or "America/Los_Angeles",
+        "--locale",
+        normalize_cdp_locale(locale),
+    ]
+    if deferred_url and deferred_url.strip():
+        cmd.extend(["--deferred-url", deferred_url.strip()])
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+        close_fds=True,
+    )
+    return int(proc.pid)
 
 
 def stop_cdp_timezone_guard(account_id: str) -> None:
@@ -524,3 +651,32 @@ def get_cdp_guard_status(account_id: str) -> dict[str, Any]:
             "last_error": None,
         }
     return guard.status()
+
+
+def _run_cli() -> int:
+    parser = argparse.ArgumentParser(description="Detached CDP timezone/locale guard")
+    parser.add_argument("--account", required=True)
+    parser.add_argument("--cdp-port", type=int, required=True)
+    parser.add_argument("--timezone", required=True)
+    parser.add_argument("--locale", default="en-US")
+    parser.add_argument("--deferred-url", default="")
+    args = parser.parse_args()
+
+    guard = CdpTimezoneGuard(
+        account_id=args.account,
+        cdp_port=args.cdp_port,
+        timezone=args.timezone,
+        locale=args.locale,
+        deferred_url=args.deferred_url or None,
+    )
+    guard.start()
+    try:
+        while guard._thread.is_alive():
+            guard._thread.join(timeout=1.0)
+    except KeyboardInterrupt:
+        guard.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_cli())

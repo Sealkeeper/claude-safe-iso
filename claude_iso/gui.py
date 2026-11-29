@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -84,8 +85,10 @@ from .profile_ops import (
 from .sandboxie import (
     detect_sandboxie,
     ensure_sandboxie_box,
+    list_sandboxie_box_pids,
     render_sandboxie_section,
     terminate_sandboxie_box,
+    verify_box_process_containment,
 )
 from .updater import check_for_updates, perform_one_click_update
 from .utils import (
@@ -94,6 +97,7 @@ from .utils import (
     StateStore,
     check_claude_region_support,
     detect_local_system_proxy,
+    get_windows_timezone_iana,
     is_windows_tz_matching,
     language_for_country,
     now_iso,
@@ -228,6 +232,7 @@ class DesktopBridge(QObject):
     """PySide6 ↔ Web UI 双向桥接对象（零开放端口，纯本地 QWebChannel 通信）。"""
 
     stateUpdated = Signal(str)
+    auditTicked = Signal(str)
     configChanged = Signal()
     logAppended = Signal(str)
     actionFinished = Signal(str)
@@ -252,7 +257,7 @@ class DesktopBridge(QObject):
         self._detected_cache: dict[str, dict[str, Any]] | None = None
         self._secrets_cache: tuple[float, dict[str, str]] | None = None
         self._archives_cache: tuple[int, dict[str, list[dict[str, Any]]]] | None = None
-        self._last_state_json: str = ""
+        self._last_state_sig: str = ""
 
         self._ensure_initial_config()
         self.app_cfg = load_config(
@@ -266,7 +271,7 @@ class DesktopBridge(QObject):
         self.monitor_timer.timeout.connect(lambda: self.triggerAudit(False, True))
 
         self.watchdog_timer = QTimer(self)
-        self.watchdog_timer.setInterval(max(10, self.app_cfg.global_cfg.ip_watchdog_interval_sec) * 1000)
+        self.watchdog_timer.setInterval(self._next_watchdog_interval_ms())
         self.watchdog_timer.timeout.connect(self._run_ip_watchdog_tick)
 
         if auto_monitor:
@@ -422,9 +427,16 @@ class DesktopBridge(QObject):
                 labels.append(item)
         return (len(raw_items) == 0), labels, first_input
 
+    def _next_watchdog_interval_ms(self) -> int:
+        """为周期 IP 漂移看门狗增加 ±25% 随机抖动，避免固定节拍产生自动化特征。"""
+        base = max(15, int(self.app_cfg.global_cfg.ip_watchdog_interval_sec))
+        jittered = max(15.0, base * random.uniform(0.85, 1.35))
+        return int(jittered * 1000)
+
     def build_state_dict(self) -> dict[str, Any]:
         g = self.app_cfg.global_cfg
         env_map = self._read_secrets_map_cached()
+        host_tz = get_windows_timezone_iana()
         accounts_list: list[dict[str, Any]] = []
         for acc in self.app_cfg.accounts.values():
             st = self.state_store.load(acc.account_id)
@@ -498,7 +510,7 @@ class DesktopBridge(QObject):
                     "claude_code": acc.claude_code,
                     "secrets": acc_secrets,
                     "last_check": chk,
-                    "guard_stats": self.state_store.get_guard_stats(acc.account_id),
+                    "guard_stats": self.state_store.get_guard_stats(acc.account_id, state=st),
                     "claude_region": check_claude_region_support(
                         (chk.get("loc") if isinstance(chk, dict) and chk.get("loc") else None)
                         or acc.expected_country
@@ -509,11 +521,13 @@ class DesktopBridge(QObject):
                         acc.timezone,
                         geo_timezone=geo_tz,
                         cdp_override_enabled=acc.cdp_timezone_override,
+                        host_tz=host_tz,
                     ),
                     "tz_warning": check_windows_timezone_notice(
                         acc.timezone,
                         geo_timezone=geo_tz,
                         cdp_override_enabled=acc.cdp_timezone_override,
+                        host_tz=host_tz,
                     ),
                 }
             )
@@ -613,11 +627,15 @@ class DesktopBridge(QObject):
         # 窗口隐藏在托盘时跳过向不可见 WebView 推送大段 JSON 重绘 DOM，省内存与 CPU
         if self._window is not None and not self._window.isVisible():
             return
-        payload = json.dumps(self.build_state_dict(), ensure_ascii=False)
-        if not force and payload == self._last_state_json:
+        state_dict = self.build_state_dict()
+        # 去重签名必须剔除每 3s 必变的 audited_at，仅时间戳变化时只发 8 字节轻量信号
+        sig_dict = {k: v for k, v in state_dict.items() if k != "audited_at"}
+        sig = json.dumps(sig_dict, ensure_ascii=False)
+        if not force and sig == self._last_state_sig:
+            self.auditTicked.emit(str(state_dict.get("audited_at") or "-"))
             return
-        self._last_state_json = payload
-        self.stateUpdated.emit(payload)
+        self._last_state_sig = sig
+        self.stateUpdated.emit(json.dumps(state_dict, ensure_ascii=False))
 
     def _find_free_port(self, start_port: int, exclude: set[int]) -> int:
         from .utils import is_tcp_port_open
@@ -674,7 +692,7 @@ class DesktopBridge(QObject):
         self.state_store = StateStore(self.app_cfg.global_cfg.runtime_dir)
         self._secrets_cache = None
         self._archives_cache = None
-        self.watchdog_timer.setInterval(max(10, self.app_cfg.global_cfg.ip_watchdog_interval_sec) * 1000)
+        self.watchdog_timer.setInterval(self._next_watchdog_interval_ms())
         self.configChanged.emit()
         self._push_state(force=True)
         if self._auto_monitor:
@@ -683,7 +701,8 @@ class DesktopBridge(QObject):
             self._detected_cache = None
 
     def _run_ip_watchdog_tick(self) -> None:
-        """后台 IP 漂移看门狗：仅复核运行中的通道，一旦漂移立即触发 Kill Switch。"""
+        """后台 IP 漂移看门狗：仅复核运行中的通道（中立 Cloudflare Trace + 随机抖动），一旦漂移立即触发 Kill Switch。"""
+        self.watchdog_timer.setInterval(self._next_watchdog_interval_ms())
         if self._audit_busy:
             return
 
@@ -902,6 +921,9 @@ class DesktopBridge(QObject):
                 for acc in self.app_cfg.accounts.values():
                     stop_cdp_timezone_guard(acc.account_id)
                     st = self.state_store.load(acc.account_id)
+                    for app_rec in st.get("apps") or []:
+                        if isinstance(app_rec, dict) and app_rec.get("cdp_guard_pid"):
+                            terminate_pid(int(app_rec["cdp_guard_pid"]), include_tree=True)
                     _, app_pids = discover_account_pids(acc, self.app_cfg.global_cfg, st, procs)
                     total_apps += sum(1 for pid in app_pids if terminate_pid(pid, include_tree=True))
                     if sb["installed"] and sb["start_exe"]:
@@ -1149,6 +1171,9 @@ class DesktopBridge(QObject):
                 stop_cdp_timezone_guard(acc.account_id)
                 procs = snapshot_processes()
                 st = self.state_store.load(acc.account_id)
+                for app_rec in st.get("apps") or []:
+                    if isinstance(app_rec, dict) and app_rec.get("cdp_guard_pid"):
+                        terminate_pid(int(app_rec["cdp_guard_pid"]), include_tree=True)
                 _, app_pids = discover_account_pids(acc, self.app_cfg.global_cfg, st, procs)
                 killed = sum(1 for pid in app_pids if terminate_pid(pid, include_tree=True))
                 sb = detect_sandboxie(self.app_cfg.global_cfg)
@@ -1505,17 +1530,28 @@ class DesktopBridge(QObject):
                     )
                     launched.append((sp2, execute_launch(eff_acc, sp2, self.state_store)))
                 elif target == "code":
-                    chosen = str(backend or acc.claude_code.get("backend", "native"))
+                    chosen = str(backend or eff_acc.claude_code.get("backend", "native"))
                     if chosen == "native":
                         sp = build_claude_code_native_spec(
-                            acc,
+                            eff_acc,
                             self.app_cfg.global_cfg,
                             other_account_ids=all_acc_ids,
                         )
                     elif chosen == "docker":
-                        sp = build_claude_code_docker_spec(acc, self.app_cfg.global_cfg)
+                        sp = build_claude_code_docker_spec(eff_acc, self.app_cfg.global_cfg)
                     else:
-                        sp = build_claude_code_wsl_spec(acc, self.app_cfg.global_cfg)
+                        sp = build_claude_code_wsl_spec(eff_acc, self.app_cfg.global_cfg)
+                    is_sb_start = bool(
+                        sp.sandbox_active
+                        and sp.sandbox_name
+                        and sp.command
+                        and Path(sp.command[0]).name.lower() == "start.exe"
+                    )
+                    before_box_pids: set[int] = (
+                        set(list_sandboxie_box_pids(sp.sandbox_name, sp.command[0]) or ())  # type: ignore[arg-type]
+                        if is_sb_start
+                        else set()
+                    )
                     creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
                     cmd = ["cmd.exe", "/k", *sp.command] if os.name == "nt" else sp.command
                     proc = subprocess.Popen(
@@ -1524,18 +1560,41 @@ class DesktopBridge(QObject):
                         cwd=str(sp.cwd) if sp.cwd else None,
                         creationflags=creationflags,
                     )
+                    sandbox_verified = False
+                    sandbox_pids: list[int] = []
+                    if is_sb_start and sp.sandbox_name:
+                        containment = verify_box_process_containment(
+                            sp.sandbox_name,
+                            sp.command[0],
+                            timeout_sec=5.0,
+                            expected_exe_names=("cmd.exe", "node.exe", "claude.exe", "powershell.exe"),
+                            before_pids=before_box_pids,
+                        )
+                        if not containment["verified"]:
+                            terminate_pid(proc.pid, include_tree=True)
+                            if not before_box_pids:
+                                terminate_sandboxie_box(sp.sandbox_name, sp.command[0])
+                            raise LauncherError(
+                                f"Claude Code 启动后沙盒入笼核验失败：{containment['detail']}，已中止启动防裸奔。"
+                            )
+                        sandbox_verified = True
+                        matched_pids = list(containment.get("matched_pids") or [])
+                        sandbox_pids = matched_pids or list(containment["pids"])
                     rec = {
                         "kind": sp.kind,
                         "pid": proc.pid,
+                        "launcher_pid": proc.pid,
                         "profile_dir": str(sp.profile_dir) if sp.profile_dir else None,
                         "container_name": sp.container_name,
                         "wsl_distro": sp.wsl_distro,
                         "sandbox_active": sp.sandbox_active,
                         "sandbox_name": sp.sandbox_name,
+                        "sandbox_verified": sandbox_verified,
+                        "sandbox_pids": sandbox_pids,
                         "cdp_port": sp.cdp_port,
                         "started_at": now_iso(),
                     }
-                    self.state_store.add_app(acc.account_id, rec)
+                    self.state_store.add_app(eff_acc.account_id, rec)
                     launched.append((sp, rec))
                 else:
                     raise LauncherError(f"未知启动目标：{target}")
@@ -2101,18 +2160,26 @@ class ClaudeIsoMainWindow(QMainWindow):
             except Exception:
                 pass
             self._single_instance_server = None
-        entry = PROJECT_ROOT / "claude-iso-gui.py"
-        if entry.is_file():
-            creationflags = 0
-            if os.name == "nt":
-                creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                    subprocess, "DETACHED_PROCESS", 0
-                )
+        creationflags = 0
+        if os.name == "nt":
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+        if getattr(sys, "frozen", False):
+            # 便携版冻结可执行文件：直接重新拉起自身 exe
             subprocess.Popen(
-                [sys.executable, str(entry)],
-                cwd=str(PROJECT_ROOT),
+                [sys.executable],
+                cwd=str(Path(sys.executable).resolve().parent),
                 creationflags=creationflags,
             )
+        else:
+            entry = PROJECT_ROOT / "claude-iso-gui.py"
+            if entry.is_file():
+                subprocess.Popen(
+                    [sys.executable, str(entry)],
+                    cwd=str(PROJECT_ROOT),
+                    creationflags=creationflags,
+                )
         self.quit_completely()
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802

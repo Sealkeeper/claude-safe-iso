@@ -603,9 +603,10 @@ class ConfigEditorAndGuiTests(unittest.TestCase):
             self.assertNotIn("secret-relay-1", yaml_preview)
             self.assertIn("********", yaml_preview)
 
-            # Dry-Run 预览含 Web App 与本机 Claude Code
+            # Dry-Run 预览含 Web App（CDP 启用时先开 about:blank 再延迟跳转 claude.ai）与本机 Claude Code
             dry_preview = bridge.previewDryRun("acc1")
-            self.assertIn("--app=https://claude.ai", dry_preview)
+            self.assertIn("--app=about:blank", dry_preview)
+            self.assertIn("https://claude.ai", dry_preview)
             self.assertIn("claude_code_native", dry_preview)
 
             # 创建与删除账号闭环
@@ -683,10 +684,11 @@ class V02UpgradeTests(unittest.TestCase):
             self.assertEqual(audit.tun_warnings[0].category, "TUN_FAKE_IP_BYPASS")
             self.assertEqual(len(audit.tcp_leaks), 0)
 
-            # Web App 无边框独立窗口 + 本机轻量 Claude Code
+            # Web App 无边框独立窗口（开启 CDP 时先开 about:blank，覆写确认后自动跳转 claude.ai）+ 本机轻量 Claude Code
             wa = build_browser_spec(acc1, app_cfg.global_cfg, app_mode=True, dry_run=True)
             self.assertEqual(wa.kind, "chrome_webapp")
-            self.assertIn("--app=https://claude.ai", " ".join(wa.command))
+            self.assertIn("--app=about:blank", " ".join(wa.command))
+            self.assertEqual(wa.deferred_url, "https://claude.ai")
 
             nat = build_claude_code_native_spec(acc1, app_cfg.global_cfg, dry_run=True)
             self.assertEqual(nat.kind, "claude_code_native")
@@ -2278,6 +2280,205 @@ class V11UxUpgradeTests(unittest.TestCase):
             bridge._push_state(force=True)
             app.processEvents()
             self.assertEqual(len(emitted_states), 2)
+            bridge.shutdown()
+            app.processEvents()
+
+    def test_v151_neutral_trace_no_custom_ua_and_parallel_verify(self) -> None:
+        from unittest.mock import patch
+
+        from claude_iso.verifier import (
+            _NEUTRAL_HTTP_UA,
+            fetch_cloudflare_trace,
+            select_safe_trace_urls,
+            verify_account_egress,
+        )
+
+        # 1) 默认过滤掉 claude.ai/anthropic.com，防止高频看门狗主动打向 claude.ai
+        filtered = select_safe_trace_urls(
+            ["https://claude.ai/cdn-cgi/trace", "https://www.cloudflare.com/cdn-cgi/trace"],
+            allow_claude=False,
+        )
+        self.assertEqual(filtered, ("https://www.cloudflare.com/cdn-cgi/trace",))
+        fallback = select_safe_trace_urls(["https://claude.ai/cdn-cgi/trace"], allow_claude=False)
+        self.assertTrue(all("claude.ai" not in u for u in fallback))
+        self.assertIn("https://1.1.1.1/cdn-cgi/trace", fallback)
+
+        # 2) Trace 请求头不得包含 claude-iso-verifier 自定义脚本 UA
+        seen_headers: list[dict[str, str]] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.close()
+
+        class _FakeOpener:
+            def open(self, req, timeout=5.0):
+                seen_headers.append(dict(req.header_items()))
+                return _FakeResp(b"ip=203.0.113.11\nloc=US\ncolo=LAX\nwarp=off\n")
+
+        with patch("claude_iso.verifier._build_strict_proxy_opener", return_value=_FakeOpener()):
+            parsed, _, _ = fetch_cloudflare_trace("http://127.0.0.1:17891", ["https://1.1.1.1/cdn-cgi/trace"])
+        self.assertEqual(parsed["ip"], "203.0.113.11")
+        ua = seen_headers[0].get("User-agent") or seen_headers[0].get("User-Agent") or ""
+        self.assertNotIn("claude-iso-verifier", ua)
+        self.assertEqual(ua, _NEUTRAL_HTTP_UA)
+
+        # 3) verify_account_egress 默认绝不把 claude.ai 传给 fetch_cloudflare_trace
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["global"]["trace_urls"] = [
+                "https://claude.ai/cdn-cgi/trace",
+                "https://1.1.1.1/cdn-cgi/trace",
+            ]
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            captured_urls: list[tuple[str, ...]] = []
+
+            def _fake_trace(proxy_url, trace_urls, timeout_sec=12.0):
+                captured_urls.append(tuple(trace_urls))
+                return ({"ip": "203.0.113.11", "loc": "US", "colo": "LAX", "warp": "off"}, trace_urls[0], 35)
+
+            with patch("claude_iso.verifier.is_tcp_port_open", return_value=True), patch(
+                "claude_iso.verifier.fetch_cloudflare_trace", side_effect=_fake_trace
+            ):
+                res = verify_account_egress(acc1, app_cfg.global_cfg)
+            self.assertTrue(res.ok)
+            self.assertEqual(captured_urls[0], ("https://1.1.1.1/cdn-cgi/trace",))
+
+    def test_v151_cdp_deferred_navigation_after_tz_override_and_error_check(self) -> None:
+        from claude_iso.cdp_guard import CdpTimezoneGuard
+
+        guard = CdpTimezoneGuard(
+            "acc1",
+            37891,
+            "America/Los_Angeles",
+            "en-US",
+            deferred_url="https://claude.ai",
+        )
+        sent_cmds: list[dict] = []
+
+        def _fake_send_frame(_sock, payload_text, opcode=0x1):
+            sent_cmds.append(json.loads(payload_text))
+
+        guard._send_frame = _fake_send_frame  # type: ignore[method-assign]
+        # 1) 附着到 about:blank 页面 -> 仅发 Emulation 命令，此时尚未导航
+        guard._handle_cdp_event(
+            None,  # type: ignore[arg-type]
+            {
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "S-1",
+                    "targetInfo": {"type": "page", "url": "about:blank"},
+                },
+            },
+            get_targets_id=99,
+        )
+        methods_before = [c["method"] for c in sent_cmds]
+        self.assertIn("Emulation.setTimezoneOverride", methods_before)
+        self.assertNotIn("Page.navigate", methods_before)
+
+        # 2) 收到 setTimezoneOverride 成功回报后才触发 Page.navigate -> https://claude.ai
+        tz_cmd = next(c for c in sent_cmds if c["method"] == "Emulation.setTimezoneOverride")
+        guard._handle_cdp_event(None, {"id": tz_cmd["id"], "result": {}}, get_targets_id=99)  # type: ignore[arg-type]
+        nav_cmds = [c for c in sent_cmds if c["method"] == "Page.navigate"]
+        self.assertEqual(len(nav_cmds), 1)
+        self.assertEqual(nav_cmds[0]["params"]["url"], "https://claude.ai")
+        self.assertEqual(nav_cmds[0]["sessionId"], "S-1")
+        self.assertEqual(guard.navigated_urls, ["https://claude.ai"])
+
+        # 3) 若某 CDP 命令返回 error，应记录到 last_error
+        guard._handle_cdp_event(
+            None,  # type: ignore[arg-type]
+            {"id": nav_cmds[0]["id"], "error": {"code": -32000, "message": "Invalid timezone"}},
+            get_targets_id=99,
+        )
+        self.assertIn("Invalid timezone", guard.last_error or "")
+
+    def test_v151_sandboxie_closed_paths_cli_tz_gate_and_push_state_dedupe(self) -> None:
+        import os
+        from argparse import Namespace
+        from unittest.mock import patch
+
+        from claude_iso.cli import _cmd_start
+        from claude_iso.sandboxie import build_sandboxie_entries
+        from claude_iso.utils import LauncherError
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            # 1) Sandboxie ClosedFilePath 覆盖 .claude.json / AnthropicClaude / archives / diagnostics / logs
+            _, entries = build_sandboxie_entries(acc1, app_cfg.global_cfg, other_account_ids=["acc1", "acc2"])
+            closed = {v for k, v, _ in entries if k == "ClosedFilePath"}
+            self.assertIn(r"%USERPROFILE%\.claude.json", closed)
+            self.assertIn(r"%LOCALAPPDATA%\AnthropicClaude", closed)
+            self.assertIn(str((app_cfg.global_cfg.runtime_dir / "archives").resolve()), closed)
+            self.assertIn(str((app_cfg.global_cfg.runtime_dir / "diagnostics").resolve()), closed)
+            self.assertIn(str((app_cfg.global_cfg.runtime_dir / "logs").resolve()), closed)
+
+            # 2) CLI 启动 Claude Desktop 在本机时区不匹配时必须拦截
+            args = Namespace(
+                config=str(cfg_path),
+                secrets=str(sec_path),
+                account="acc1",
+                target="desktop",
+                backend=None,
+                workdir=None,
+                url=None,
+                extra_args=[],
+                dry_run=False,
+                force_skip_ip_check=False,
+                force_skip_tz_check=False,
+            )
+            fake_tz = {
+                "ok": False,
+                "current_win_tz": "China Standard Time",
+                "current_iana": "Asia/Shanghai",
+                "expected_iana": "America/Los_Angeles",
+                "expected_win_tz": "Pacific Standard Time",
+            }
+            with patch("claude_iso.cli.build_claude_desktop_spec", return_value=object()), patch(
+                "claude_iso.cli.is_windows_tz_matching", return_value=fake_tz
+            ):
+                with self.assertRaises(LauncherError) as ctx:
+                    _cmd_start(args)
+            self.assertIn("拒绝启动 Claude Desktop", str(ctx.exception))
+
+            # 3) GUI _push_state 即使 audited_at 每 3s 变化也绝不重复推送整包 stateUpdated，仅发 auditTicked
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+            from PySide6.QtWidgets import QApplication
+            from claude_iso.gui import DesktopBridge
+
+            app = QApplication.instance() or QApplication([])
+            bridge = DesktopBridge(
+                parent_window=None,
+                config_path=cfg_path,
+                secrets_path=sec_path,
+                auto_monitor=False,
+            )
+            emitted_states: list[str] = []
+            emitted_ticks: list[str] = []
+            bridge.stateUpdated.connect(lambda s: emitted_states.append(s))
+            bridge.auditTicked.connect(lambda t: emitted_ticks.append(t))
+
+            bridge._audited_at = "23:00:01"
+            bridge._push_state()
+            bridge._audited_at = "23:00:04"
+            bridge._push_state()
+            bridge._audited_at = "23:00:07"
+            bridge._push_state()
+            app.processEvents()
+
+            self.assertEqual(len(emitted_states), 1)
+            self.assertEqual(emitted_ticks, ["23:00:04", "23:00:07"])
             bridge.shutdown()
             app.processEvents()
 

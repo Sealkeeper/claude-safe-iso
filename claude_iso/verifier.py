@@ -119,6 +119,34 @@ def _build_strict_proxy_opener(proxy_url: str) -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_StrictProxyHandler(proxy_url))
 
 
+_NEUTRAL_HTTP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+NEUTRAL_TRACE_URLS: tuple[str, ...] = (
+    "https://1.1.1.1/cdn-cgi/trace",
+    "https://www.cloudflare.com/cdn-cgi/trace",
+)
+
+
+def select_safe_trace_urls(
+    trace_urls: tuple[str, ...] | list[str],
+    *,
+    allow_claude: bool = False,
+) -> tuple[str, ...]:
+    """过滤出安全的 Trace 探测列表；默认剔除 claude.ai/anthropic.com，防止高频看门狗主动污染住宅 IP Bot 分数。"""
+    cleaned = [str(u).strip() for u in trace_urls if str(u).strip()]
+    if allow_claude:
+        return tuple(cleaned) if cleaned else NEUTRAL_TRACE_URLS
+    neutral = [
+        u
+        for u in cleaned
+        if "claude.ai" not in u.lower() and "anthropic.com" not in u.lower()
+    ]
+    return tuple(neutral) if neutral else NEUTRAL_TRACE_URLS
+
+
 def fetch_cloudflare_trace(
     proxy_url: str,
     trace_urls: tuple[str, ...] | list[str],
@@ -140,7 +168,7 @@ def fetch_cloudflare_trace(
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "claude-iso-verifier/0.2",
+                "User-Agent": _NEUTRAL_HTTP_UA,
                 "Accept": "text/plain",
             },
         )
@@ -525,7 +553,7 @@ def _fetch_json_via_proxy(proxy_url: str, url: str, timeout_sec: float) -> dict[
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "claude-iso-verifier/1.0",
+            "User-Agent": _NEUTRAL_HTTP_UA,
             "Accept": "application/json",
         },
     )
@@ -595,7 +623,7 @@ def fetch_ip_purity(
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "claude-iso-verifier/0.2",
+                "User-Agent": _NEUTRAL_HTTP_UA,
                 "Accept": "application/json",
             },
         )
@@ -613,17 +641,17 @@ def probe_claude_endpoints(
     proxy_url: str,
     timeout_sec: float = 8.0,
 ) -> dict[str, dict[str, Any]]:
-    """经由账号代理探测 Claude 核心域名连通性与响应耗时。"""
-    opener = _build_strict_proxy_opener(proxy_url)
+    """经由账号代理并发探测 Claude 核心域名连通性与响应耗时（仅手动体检时调用）。"""
     targets = {
         "claude.ai": "https://claude.ai/cdn-cgi/trace",
         "api.anthropic.com": "https://api.anthropic.com/",
     }
-    report: dict[str, dict[str, Any]] = {}
-    for name, url in targets.items():
+
+    def _probe_one(name: str, url: str) -> tuple[str, dict[str, Any]]:
+        opener = _build_strict_proxy_opener(proxy_url)
         req = urllib.request.Request(
             url,
-            headers={"User-Agent": "claude-iso-verifier/0.2"},
+            headers={"User-Agent": _NEUTRAL_HTTP_UA},
             method="GET",
         )
         t0 = time.monotonic()
@@ -631,7 +659,7 @@ def probe_claude_endpoints(
             with opener.open(req, timeout=timeout_sec) as resp:
                 code = int(getattr(resp, "status", 200))
             ms = int((time.monotonic() - t0) * 1000)
-            report[name] = {"ok": True, "code": code, "ms": ms}
+            return name, {"ok": True, "code": code, "ms": ms}
         except urllib.error.HTTPError as exc:
             ms = int((time.monotonic() - t0) * 1000)
             code = int(exc.code)
@@ -641,14 +669,20 @@ def probe_claude_endpoints(
                 entry: dict[str, Any] = {"ok": reachable, "code": code, "ms": ms}
                 if code == 403:
                     entry["blocked"] = True
-                report[name] = entry
-            else:
-                # Anthropic API 根路径返回 401/403/404/405 属于正常网络可达（未携带 API Key）
-                reachable = code in (200, 301, 302, 400, 401, 403, 404, 405)
-                report[name] = {"ok": reachable, "code": code, "ms": ms}
+                return name, entry
+            # Anthropic API 根路径返回 401/403/404/405 属于正常网络可达（未携带 API Key）
+            reachable = code in (200, 301, 302, 400, 401, 403, 404, 405)
+            return name, {"ok": reachable, "code": code, "ms": ms}
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            report[name] = {"ok": False, "code": None, "ms": ms, "error": str(exc)}
+            return name, {"ok": False, "code": None, "ms": ms, "error": str(exc)}
+
+    report: dict[str, dict[str, Any]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets)) as pool:
+        futs = [pool.submit(_probe_one, name, url) for name, url in targets.items()]
+        for fut in futs:
+            name, data = fut.result()
+            report[name] = data
     return report
 
 
@@ -656,10 +690,12 @@ def check_timezone_status(
     expected_iana: str,
     geo_timezone: str | None = None,
     cdp_override_enabled: bool = False,
+    *,
+    host_tz: tuple[str | None, str | None] | None = None,
 ) -> dict[str, Any]:
     """返回结构化时区一致性状态，用于 UI 分级展示、一键对齐与 Desktop 硬门禁。"""
     geo_mismatch = bool(geo_timezone and geo_timezone.lower() != expected_iana.lower())
-    host_chk = is_windows_tz_matching(expected_iana)
+    host_chk = is_windows_tz_matching(expected_iana, host_tz=host_tz)
     win_tz = host_chk["current_win_tz"]
     mapped_iana = host_chk["current_iana"]
     host_mismatch = bool(win_tz and not host_chk["ok"])
@@ -692,6 +728,8 @@ def check_windows_timezone_notice(
     expected_iana: str,
     geo_timezone: str | None = None,
     cdp_override_enabled: bool = False,
+    *,
+    host_tz: tuple[str | None, str | None] | None = None,
 ) -> str | None:
     """比对 Windows 系统时区、账号绑定时区与出口 IP 地理时区，返回明确提示。"""
     notices: list[str] = []
@@ -700,7 +738,7 @@ def check_windows_timezone_notice(
             f"出口 IP 地理时区为 {geo_timezone}，与账号配置时区 {expected_iana} 不一致"
         )
 
-    win_tz, mapped_iana = get_windows_timezone_iana()
+    win_tz, mapped_iana = host_tz if host_tz is not None else get_windows_timezone_iana()
     if win_tz and (not mapped_iana or mapped_iana.lower() != expected_iana.lower()):
         current_label = f"{win_tz} ({mapped_iana})" if mapped_iana else win_tz
         if cdp_override_enabled:
@@ -724,6 +762,7 @@ def verify_account_egress(
     force_skip_lock: bool = False,
     include_purity: bool = False,
     include_services: bool = False,
+    allow_claude_trace: bool = False,
 ) -> VerifyResult:
     """执行启动前出口 IP 自检并按 strict_ip_lock / block_datacenter_ip 决定是否放行。"""
     proxy_url = f"http://127.0.0.1:{account.mihomo_port}"
@@ -746,10 +785,14 @@ def verify_account_egress(
             state_store.set_last_check(account.account_id, result.to_state_dict())
         return result
 
+    safe_trace_urls = select_safe_trace_urls(
+        global_cfg.trace_urls,
+        allow_claude=allow_claude_trace,
+    )
     try:
         trace, used_url, latency_ms = fetch_cloudflare_trace(
             proxy_url=proxy_url,
-            trace_urls=global_cfg.trace_urls,
+            trace_urls=safe_trace_urls,
             timeout_sec=global_cfg.trace_timeout_sec,
         )
     except EgressVerificationError as exc:
@@ -775,29 +818,40 @@ def verify_account_egress(
     colo = trace.get("colo", "").strip().upper() or None
     warp = trace.get("warp", "").strip() or None
 
-    purity: IpPurityInfo | None = None
-    if (include_purity or account.block_datacenter_ip) and global_cfg.enable_ip_purity_check:
-        if global_cfg.multi_source_purity:
-            purity = fetch_multi_source_ip_purity(
-                proxy_url=proxy_url,
-                ip=actual_ip,
-                url_template=global_cfg.ip_purity_url,
-                timeout_sec=min(8.0, global_cfg.trace_timeout_sec),
-            )
-        else:
-            purity = fetch_ip_purity(
-                proxy_url=proxy_url,
-                ip=actual_ip,
-                url_template=global_cfg.ip_purity_url,
-                timeout_sec=min(8.0, global_cfg.trace_timeout_sec),
-            )
+    need_purity = bool((include_purity or account.block_datacenter_ip) and global_cfg.enable_ip_purity_check)
+    sub_timeout = min(8.0, global_cfg.trace_timeout_sec)
 
-    services: dict[str, dict[str, Any]] | None = None
-    if include_services:
-        services = probe_claude_endpoints(
+    def _run_purity() -> IpPurityInfo | None:
+        if global_cfg.multi_source_purity:
+            return fetch_multi_source_ip_purity(
+                proxy_url=proxy_url,
+                ip=actual_ip,
+                url_template=global_cfg.ip_purity_url,
+                timeout_sec=sub_timeout,
+            )
+        return fetch_ip_purity(
             proxy_url=proxy_url,
-            timeout_sec=min(8.0, global_cfg.trace_timeout_sec),
+            ip=actual_ip,
+            url_template=global_cfg.ip_purity_url,
+            timeout_sec=sub_timeout,
         )
+
+    purity: IpPurityInfo | None = None
+    services: dict[str, dict[str, Any]] | None = None
+    if need_purity and include_services:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_purity = pool.submit(_run_purity)
+            fut_services = pool.submit(probe_claude_endpoints, proxy_url, sub_timeout)
+            purity = fut_purity.result()
+            services = fut_services.result()
+    else:
+        if need_purity:
+            purity = _run_purity()
+        if include_services:
+            services = probe_claude_endpoints(
+                proxy_url=proxy_url,
+                timeout_sec=sub_timeout,
+            )
 
     tz_warning = check_windows_timezone_notice(
         account.timezone,

@@ -36,7 +36,7 @@ from .profile_ops import (
     restore_profile_archive,
 )
 from .sandboxie import detect_sandboxie, ensure_sandboxie_box, render_sandboxie_section, terminate_sandboxie_box
-from .utils import LauncherError, StateStore, terminate_pid
+from .utils import LauncherError, StateStore, is_windows_tz_matching, terminate_pid
 from .verifier import EgressVerificationError, verify_account_egress
 
 
@@ -260,6 +260,16 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 print(f"     [NOTE] {note}")
         return 0
 
+    # 第 0 步：Claude Desktop 本机系统时区硬门禁（与 GUI 保持一致，防止跨时区裸奔）
+    if target in ("desktop", "all") and not getattr(args, "force_skip_tz_check", False):
+        tz_chk = is_windows_tz_matching(acc.timezone)
+        if not tz_chk["ok"]:
+            raise LauncherError(
+                f"本机系统时区 ({tz_chk['current_iana'] or tz_chk['current_win_tz']}) "
+                f"与目标时区 {acc.timezone} 不一致，拒绝启动 Claude Desktop"
+                "（请先对齐系统时区，或仅在排查时使用 --force-skip-tz-check）。"
+            )
+
     # 第 1 步：确保账号独立 Mihomo 链式代理已就绪
     mihomo_info = start_mihomo(acc, app_cfg.global_cfg, store, restart=False)
     print(f"[1/3] Mihomo({acc.account_id}) 就绪：127.0.0.1:{mihomo_info['port']} (PID {mihomo_info['pid']})")
@@ -282,17 +292,18 @@ def _cmd_start(args: argparse.Namespace) -> int:
         f"loc={check_res.loc or '-'} colo={check_res.colo or '-'} ({check_res.latency_ms}ms)"
     )
 
-    # 第 3 步：拉起隔离应用
+    # 第 3 步：拉起隔离应用（CLI 退出后仍通过独立后台守护维持 CDP 时区覆写）
     exit_code = 0
     for spec in specs:
         for note in spec.notes:
             print(f"[NOTE] {note}")
-        rec = execute_launch(acc, spec, store)
+        rec = execute_launch(acc, spec, store, detach_cdp_guard=True)
         if spec.interactive:
             exit_code = int(rec.get("returncode", 0))
             print(f"[3/3] 交互会话结束：{spec.kind} (exit={exit_code})")
         else:
-            print(f"[3/3] 已启动隔离环境：{spec.kind} (PID {rec['pid']}) | profile={spec.profile_dir}")
+            guard_note = f" | cdp_guard_pid={rec['cdp_guard_pid']}" if rec.get("cdp_guard_pid") else ""
+            print(f"[3/3] 已启动隔离环境：{spec.kind} (PID {rec['pid']}) | profile={spec.profile_dir}{guard_note}")
     return exit_code
 
 
@@ -305,6 +316,9 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     for acc in accounts:
         stop_cdp_timezone_guard(acc.account_id)
         state = store.load(acc.account_id)
+        for app_rec in state.get("apps") or []:
+            if isinstance(app_rec, dict) and app_rec.get("cdp_guard_pid"):
+                terminate_pid(int(app_rec["cdp_guard_pid"]), include_tree=True)
         _, app_pids = discover_account_pids(acc, app_cfg.global_cfg, state, procs)
         killed_apps = 0
         for pid in sorted(app_pids):
@@ -507,6 +521,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--force-skip-ip-check",
         action="store_true",
         help="仅用于排查：出口 IP 不匹配时仍放行（不推荐）",
+    )
+    p_start.add_argument(
+        "--force-skip-tz-check",
+        action="store_true",
+        help="仅用于排查：跳过 Claude Desktop 启动前本机系统时区门禁（不推荐）",
     )
     p_start.set_defaults(func=_cmd_start)
 

@@ -2062,6 +2062,11 @@
       state.bridge = channel.objects.bridge;
 
       state.bridge.stateUpdated.connect((jsonStr) => applyStatePayload(jsonStr, false));
+      state.bridge.auditTicked?.connect((ts) => {
+        if (state.data) state.data.audited_at = ts;
+        const el = $("monitorLastTime");
+        if (el) el.textContent = `最近巡检：${ts || "-"}`;
+      });
       state.bridge.logAppended.connect((jsonStr) => {
         const item = JSON.parse(jsonStr);
         appendLog(item.level, item.message, item.ts);

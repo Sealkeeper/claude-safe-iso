@@ -98,13 +98,37 @@ def check_sandboxie_driver_health() -> dict[str, Any]:
 
 
 def _detect_installer_path() -> str:
-    for c in (
-        Path(r"D:\software\Sandboxie-Plus-x64-v1.19.1.exe"),
-        PROJECT_ROOT / "bin" / "Sandboxie-Plus-x64-v1.19.1.exe",
-    ):
-        if c.is_file():
-            return str(c)
+    bin_dir = PROJECT_ROOT / "bin"
+    if bin_dir.is_dir():
+        for cand in sorted(bin_dir.glob("Sandboxie-Plus*.exe"), reverse=True):
+            if cand.is_file():
+                return str(cand)
     return ""
+
+
+def _detect_sandboxie_from_service_registry() -> Path | None:
+    """从 Windows 服务注册表 SbieSvc\\ImagePath 动态发现任意自定义安装目录下的 Start.exe。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Services\SbieSvc",
+        ) as key:
+            raw_img, _ = winreg.QueryValueEx(key, "ImagePath")
+        img_str = os.path.expandvars(str(raw_img or "")).strip().strip('"')
+        if not img_str:
+            return None
+        # 兼容带参数或引号的 ImagePath，例如 `"D:\Custom\Sandboxie-Plus\SbieSvc.exe"`
+        exe_part = img_str.split(".exe", 1)[0] + ".exe" if ".exe" in img_str.lower() else img_str
+        cand = Path(exe_part).parent / "Start.exe"
+        if cand.is_file():
+            return cand
+    except OSError:
+        return None
+    return None
 
 
 def detect_sandboxie(global_cfg: GlobalConfig) -> dict[str, Any]:
@@ -119,8 +143,10 @@ def detect_sandboxie(global_cfg: GlobalConfig) -> dict[str, Any]:
             p = (PROJECT_ROOT / p).resolve()
         candidates.append(p)
     else:
+        reg_start = _detect_sandboxie_from_service_registry()
+        if reg_start is not None:
+            candidates.append(reg_start)
         for raw in (
-            r"D:\software\Sandboxie-Plus\Start.exe",
             r"C:\Program Files\Sandboxie-Plus\Start.exe",
             r"C:\Program Files (x86)\Sandboxie-Plus\Start.exe",
             r"C:\Program Files\Sandboxie\Start.exe",
@@ -219,20 +245,28 @@ def build_sandboxie_entries(
         ws_resolved = workspace_dir.resolve()
         entries.append(("OpenFilePath", f"{ws_resolved}\\*", True))
 
-    # 封堵宿主机默认浏览器、Claude/SSH 凭据以及本项目密钥/代理/运行态目录，彻底防止串号与越权读凭据
+    # 封堵宿主机默认浏览器、Claude/SSH 凭据以及本项目密钥/代理/运行态/归档目录，彻底防止串号与越权读凭据
     project_cfg_dir = str((PROJECT_ROOT / "config").resolve())
     mihomo_runtime_dir = str((global_cfg.runtime_dir / "mihomo").resolve())
     state_runtime_dir = str((global_cfg.runtime_dir / "state").resolve())
+    archives_runtime_dir = str((global_cfg.runtime_dir / "archives").resolve())
+    diagnostics_runtime_dir = str((global_cfg.runtime_dir / "diagnostics").resolve())
+    logs_runtime_dir = str((global_cfg.runtime_dir / "logs").resolve())
     closed_paths: list[str] = [
         r"%LOCALAPPDATA%\Google\Chrome\User Data",
         r"%LOCALAPPDATA%\Microsoft\Edge\User Data",
         r"%APPDATA%\Claude",
         r"%LOCALAPPDATA%\Claude",
+        r"%LOCALAPPDATA%\AnthropicClaude",
         r"%USERPROFILE%\.claude",
+        r"%USERPROFILE%\.claude.json",
         r"%USERPROFILE%\.ssh",
         project_cfg_dir,
         mihomo_runtime_dir,
         state_runtime_dir,
+        archives_runtime_dir,
+        diagnostics_runtime_dir,
+        logs_runtime_dir,
     ]
     # 逐一封禁其他账号的 Profile 目录（注意：不可封禁父目录 runtime/profiles，否则 ClosedFilePath 会覆盖自身 OpenFilePath）
     self_lower = account.account_id.strip().lower()
