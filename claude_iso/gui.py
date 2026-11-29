@@ -551,7 +551,44 @@ class DesktopBridge(QObject):
             "audits": {k: _audit_to_dict(v) for k, v in self._audits_by_id.items()},
         }
 
+    def _adjust_monitor_interval(self) -> None:
+        """按是否有活跃隔离应用与窗口可见性自适应调节巡检频率：有应用运行始终 3s，空闲/托盘自动降频省内存。"""
+        if not self._auto_monitor:
+            return
+        has_active_app = any(
+            bool(a.app_proc_summary or a.sandbox_box_pids or a.has_critical_leak)
+            for a in self._audits_by_id.values()
+        )
+        win_hidden = self._window is not None and not self._window.isVisible()
+        if has_active_app:
+            target_ms = 3000
+        elif win_hidden:
+            target_ms = 25000
+        else:
+            target_ms = 10000
+        if self.monitor_timer.interval() != target_ms:
+            self.monitor_timer.setInterval(target_ms)
+
+    def set_window_hidden(self, hidden: bool) -> None:
+        """窗口隐藏到托盘时降频并清理渲染缓存，恢复显示时立即切回高频并同步最新状态。"""
+        self._adjust_monitor_interval()
+        if hidden:
+            if os.name == "nt":
+                try:
+                    import ctypes
+
+                    ctypes.windll.kernel32.SetProcessWorkingSetSize(-1, -1, -1)
+                except Exception:
+                    pass
+        else:
+            self._push_state()
+            if self._auto_monitor:
+                QTimer.singleShot(120, lambda: self.triggerAudit(False, True))
+
     def _push_state(self) -> None:
+        # 窗口隐藏在托盘时跳过向不可见 WebView 推送大段 JSON 重绘 DOM，省内存与 CPU
+        if self._window is not None and not self._window.isVisible():
+            return
         self.stateUpdated.emit(json.dumps(self.build_state_dict(), ensure_ascii=False))
 
     def _find_free_port(self, start_port: int, exclude: set[int]) -> int:
@@ -720,6 +757,7 @@ class DesktopBridge(QObject):
                         "BLOCK",
                         f"[Kill Switch 熔断] {ev['account_id']} ({ev['trigger']}): {ev['detail']} -> 动作={ev['action']}",
                     )
+            self._adjust_monitor_interval()
             self._push_state()
             if not silent:
                 crit = sum(1 for a in audits if a.has_critical_leak)
@@ -1620,6 +1658,7 @@ class DesktopBridge(QObject):
         try:
             acc = self.app_cfg.get_account(account_id)
             chk = is_windows_tz_matching(acc.timezone)
+            self._adjust_monitor_interval()
             self._push_state()
             return json.dumps({"account_id": acc.account_id, **chk}, ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001
@@ -1745,6 +1784,7 @@ class DesktopBridge(QObject):
         try:
             acc = self.app_cfg.get_account(account_id)
             res = archive_and_reset_account_profile(acc, self.app_cfg.global_cfg, self.state_store)
+            self._adjust_monitor_interval()
             self._push_state()
             self._emit_log(
                 "WARN",
@@ -1760,6 +1800,7 @@ class DesktopBridge(QObject):
         try:
             acc = self.app_cfg.get_account(account_id)
             res = restore_profile_archive(acc, self.app_cfg.global_cfg, self.state_store, archive_name)
+            self._adjust_monitor_interval()
             self._push_state()
             self._emit_log("PASS", f"[{account_id}] 已从归档 {archive_name} 恢复 {res['restored_files']} 个文件")
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
@@ -1867,9 +1908,10 @@ class ClaudeIsoMainWindow(QMainWindow):
         sp_layout.addWidget(lbl_title)
         sp_layout.addWidget(lbl_sub)
 
-        # 内存级无痕 WebEngine Profile：彻底避免多进程/重开抢占默认磁盘 Cache 锁导致黑屏未响应
+        # 内存级无痕 WebEngine Profile + 限制 4MB 内存缓存上限，避免长驻膨胀
         self._web_profile = QWebEngineProfile(self)
         self._web_profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
+        self._web_profile.setHttpCacheMaximumSize(4 * 1024 * 1024)
         self._web_profile.setPersistentCookiesPolicy(
             QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
         )
@@ -2008,11 +2050,13 @@ class ClaudeIsoMainWindow(QMainWindow):
         ):
             event.ignore()
             self.hide()
+            self._web_profile.clearHttpCache()
+            self.bridge.set_window_hidden(True)
             if not self._tray_notified:
                 self._tray_notified = True
                 self._tray.showMessage(
                     "Claude Safe 已最小化到托盘",
-                    "CDP 原生时区守护、3s 防漏审计与 30s IP 漂移看门狗仍在后台运行，右键托盘可随时彻底退出。",
+                    "CDP 原生时区守护、自动防漏审计与 30s IP 漂移看门狗仍在后台低耗运行，右键托盘可随时彻底退出。",
                     QSystemTrayIcon.MessageIcon.Information,
                     3200,
                 )
@@ -2028,6 +2072,8 @@ def _force_show_window(win: QMainWindow) -> None:
     win.showNormal()
     win.raise_()
     win.activateWindow()
+    if isinstance(win, ClaudeIsoMainWindow):
+        win.bridge.set_window_hidden(False)
     if os.name == "nt":
         try:
             import ctypes

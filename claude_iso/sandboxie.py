@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .cdp_guard import cdp_client_port_range
 from .config import AccountConfig, GlobalConfig
 from .utils import PROJECT_ROOT, ensure_dir
 
@@ -198,10 +199,12 @@ def build_sandboxie_entries(
         ),
     ]
     if account.cdp_timezone_override and account.cdp_port > 0:
+        # Sandboxie WFP 校验的是对端源端口：精确放行该账号 CDP 守护专属 32 端口源端口段（绝不放开全量 localhost）
+        cdp_src_start, cdp_src_end = cdp_client_port_range(account.cdp_port)
         entries.append(
             (
                 "NetworkAccess",
-                f"*,Allow;Address=127.0.0.1;Port={account.cdp_port};Protocol=TCP",
+                f"*,Allow;Address=127.0.0.1;Port={cdp_src_start}-{cdp_src_end};Protocol=TCP",
                 True,
             )
         )

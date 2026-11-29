@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import socket
@@ -16,6 +17,47 @@ import urllib.request
 from typing import Any
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def cdp_client_port_range(cdp_port: int) -> tuple[int, int]:
+    """为每个账号计算专属 32 端口本地 CDP 客户端源端口段（避开 Windows 50000-50059 保留段，兼容 Sandboxie WFP 对端校验）。"""
+    base = 51000 + ((int(cdp_port) % 250) * 40)
+    return base, base + 31
+
+
+def _connect_with_source_pool(
+    host: str,
+    port: int,
+    src_range: tuple[int, int] | None = None,
+    timeout: float = 2.0,
+    start_offset: int = 0,
+) -> socket.socket:
+    """连接本地 CDP 端口；当提供源端口段时绑定专属源端口，使 Sandboxie WFP 精确放行而不放宽防火墙。"""
+    if not src_range:
+        return socket.create_connection((host, port), timeout=timeout)
+
+    start_p, end_p = src_range
+    span = max(1, end_p - start_p + 1)
+    last_bind_err: OSError | None = None
+    for idx in range(span):
+        src_port = start_p + ((start_offset + idx) % span)
+        try:
+            return socket.create_connection(
+                (host, port),
+                timeout=timeout,
+                source_address=("127.0.0.1", src_port),
+            )
+        except OSError as exc:
+            # 本地源端口处于 TIME_WAIT (10048) 或被系统保留 (10013) 时顺延下一个源端口
+            winerr = getattr(exc, "winerror", None)
+            errno_v = getattr(exc, "errno", None)
+            if winerr in (10048, 10013) or errno_v in (13, 48, 98, 10048, 10013):
+                last_bind_err = exc
+                continue
+            raise
+    if last_bind_err is not None:
+        return socket.create_connection((host, port), timeout=timeout)
+    raise OSError("无法分配本地 CDP 客户端源端口")
 
 
 def normalize_cdp_locale(language_or_locale: str) -> str:
@@ -79,6 +121,11 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
     while len(chunks) < n:
         try:
             data = sock.recv(n - len(chunks))
+        except (TimeoutError, socket.timeout):
+            # 空闲等待下一帧时把超时抛给 _run_loop 继续保活，绝不能当作断线退出（断线会撤销 Chromium 时区覆写）
+            if not chunks:
+                raise
+            continue
         except OSError:
             return None
         if not data:
@@ -121,21 +168,58 @@ def _read_ws_frame(sock: socket.socket) -> tuple[int, bytes] | None:
     return opcode, payload
 
 
-def _fetch_cdp_json(port: int, path: str, timeout: float = 1.5) -> Any:
-    """强制直连 127.0.0.1 调试端口（绝不走系统或环境代理）。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}",
-        headers={"Accept": "application/json"},
-    )
+def _fetch_cdp_json(
+    port: int,
+    path: str,
+    timeout: float = 0.8,
+    src_range: tuple[int, int] | None = None,
+    src_offset: int = 0,
+) -> Any:
+    """强制直连 127.0.0.1 调试端口（绝不走系统或环境代理，并绑定 WFP 放行的本地源端口）。"""
+    sock: socket.socket | None = None
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        sock = _connect_with_source_pool(
+            "127.0.0.1",
+            int(port),
+            src_range=src_range,
+            timeout=timeout,
+            start_offset=src_offset,
+        )
+        sock.settimeout(timeout)
+        req_raw = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{int(port)}\r\n"
+            "Accept: application/json\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req_raw)
+        resp = http.client.HTTPResponse(sock)
+        resp.begin()
+        if resp.status != 200:
+            return None
+        body = resp.read().decode("utf-8", errors="replace").strip()
+        # 短连接读完响应后立即释放本地源端口，避免 Windows 残留 120s TIME_WAIT
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0))
+        except OSError:
+            pass
+        return json.loads(body) if body else None
+    except (OSError, TimeoutError, http.client.HTTPException, json.JSONDecodeError, ValueError):
         return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
 
 
-def _ws_handshake(ws_url: str, timeout: float = 3.0) -> socket.socket:
+def _ws_handshake(
+    ws_url: str,
+    timeout: float = 3.0,
+    src_range: tuple[int, int] | None = None,
+    src_offset: int = 0,
+) -> socket.socket:
     parsed = urllib.parse.urlparse(ws_url)
     host = parsed.hostname or "127.0.0.1"
     port = int(parsed.port or 80)
@@ -143,7 +227,13 @@ def _ws_handshake(ws_url: str, timeout: float = 3.0) -> socket.socket:
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    sock = socket.create_connection((host, port), timeout=timeout)
+    sock = _connect_with_source_pool(
+        host,
+        port,
+        src_range=src_range,
+        timeout=timeout,
+        start_offset=src_offset,
+    )
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     req_lines = [
         f"GET {path} HTTP/1.1",
@@ -192,6 +282,8 @@ class CdpTimezoneGuard:
         self.cdp_port = int(cdp_port)
         self.timezone = timezone.strip() or "America/Los_Angeles"
         self.locale = normalize_cdp_locale(locale)
+        self._src_range = cdp_client_port_range(self.cdp_port)
+        self._src_cursor = 0
 
         self._stop_evt = threading.Event()
         self._lock = threading.Lock()
@@ -271,10 +363,17 @@ class CdpTimezoneGuard:
     def _wait_browser_ws_url(self, max_wait_sec: float = 15.0) -> str | None:
         deadline = time.monotonic() + max_wait_sec
         while not self._stop_evt.is_set() and time.monotonic() < deadline:
-            ver = _fetch_cdp_json(self.cdp_port, "/json/version", timeout=1.2)
+            ver = _fetch_cdp_json(
+                self.cdp_port,
+                "/json/version",
+                timeout=0.7,
+                src_range=self._src_range,
+                src_offset=self._src_cursor,
+            )
+            self._src_cursor += 1
             if isinstance(ver, dict) and ver.get("webSocketDebuggerUrl"):
                 return str(ver["webSocketDebuggerUrl"])
-            time.sleep(0.35)
+            self._stop_evt.wait(0.12)
         return None
 
     def _run_loop(self) -> None:
@@ -286,15 +385,20 @@ class CdpTimezoneGuard:
 
         sock: socket.socket | None = None
         try:
-            sock = _ws_handshake(ws_url, timeout=3.0)
+            sock = _ws_handshake(
+                ws_url,
+                timeout=3.0,
+                src_range=self._src_range,
+                src_offset=self._src_cursor,
+            )
+            self._src_cursor += 1
             sock.settimeout(1.5)
             with self._lock:
                 self._sock = sock
             self.connected = True
             self.last_error = None
 
-            # 先尝试在 browser 根上下文设置，再启用扁平化自动附着，绝不发送 Runtime.enable
-            self._apply_to_session(sock, None)
+            # 启用扁平化自动附着并枚举现有页面/Worker，绝不发送 Runtime.enable
             self._send_cmd(
                 sock,
                 "Target.setAutoAttach",
@@ -305,7 +409,7 @@ class CdpTimezoneGuard:
             while not self._stop_evt.is_set():
                 try:
                     frame = _read_ws_frame(sock)
-                except socket.timeout:
+                except (TimeoutError, socket.timeout):
                     continue
                 if frame is None:
                     break
@@ -342,6 +446,12 @@ class CdpTimezoneGuard:
                                 "Target.attachToTarget",
                                 {"targetId": tid, "flatten": True},
                             )
+                else:
+                    res_obj = event.get("result")
+                    if isinstance(res_obj, dict):
+                        sess = res_obj.get("sessionId")
+                        if isinstance(sess, str) and sess:
+                            self._apply_to_session(sock, sess)
         except Exception as exc:  # noqa: BLE001
             if not self._stop_evt.is_set():
                 self.last_error = str(exc)
@@ -366,13 +476,25 @@ def start_cdp_timezone_guard(
     timezone: str,
     locale: str,
 ) -> dict[str, Any]:
-    """启动或替换指定账号的 CDP 时区/语言守护线程。"""
+    """启动或复用指定账号的 CDP 时区/语言守护线程（参数不变且存活时无缝复用，避免新开标签时断连空窗）。"""
+    tz_clean = timezone.strip() or "America/Los_Angeles"
+    loc_clean = normalize_cdp_locale(locale)
     with _GUARDS_LOCK:
+        existing = _GUARDS.get(account_id)
+        if (
+            existing is not None
+            and not existing._stop_evt.is_set()
+            and existing._thread.is_alive()
+            and existing.cdp_port == int(cdp_port)
+            and existing.timezone == tz_clean
+            and existing.locale == loc_clean
+        ):
+            return existing.status()
         old = _GUARDS.pop(account_id, None)
     if old is not None:
         old.stop()
 
-    guard = CdpTimezoneGuard(account_id, cdp_port, timezone, locale)
+    guard = CdpTimezoneGuard(account_id, cdp_port, tz_clean, loc_clean)
     with _GUARDS_LOCK:
         _GUARDS[account_id] = guard
     guard.start()

@@ -910,7 +910,7 @@ class V10UpgradeTests(unittest.TestCase):
             self.assertIn("[ClaudeIso_acc1]", ini_txt)
             self.assertIn("NetworkEnableWFP=y", ini_txt)
             self.assertIn("Port=17891;Protocol=TCP", ini_txt)
-            self.assertIn("Port=37891;Protocol=TCP", ini_txt)
+            self.assertIn("Port=56640-56671;Protocol=TCP", ini_txt)
             self.assertIn("NetworkAccess=*,Block", ini_txt)
             self.assertIn(r"ClosedFilePath=%APPDATA%\Claude", ini_txt)
 
@@ -1896,6 +1896,71 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertIn("ACC1_RELAY_SERVER=", sec_after)
             reloaded = load_config(config_path=cfg_path, secrets_path=sec_path)
             self.assertEqual(list(reloaded.accounts.keys()), ["acc1"])
+
+    def test_v143_cdp_wfp_source_pool_and_idle_timeout_keepalive(self) -> None:
+        import base64
+        import hashlib
+        import socket
+        import threading
+
+        from claude_iso.cdp_guard import (
+            WS_GUID,
+            _read_ws_frame,
+            _ws_handshake,
+            cdp_client_port_range,
+        )
+
+        # 1) 每账号独立 32 端口源端口段不冲突且避开 Windows 50000-50059 保留段
+        r1 = cdp_client_port_range(37891)
+        r2 = cdp_client_port_range(37892)
+        self.assertEqual(r1, (56640, 56671))
+        self.assertEqual(r2, (56680, 56711))
+        self.assertGreater(r2[0], r1[1])
+
+        # 2) _ws_handshake 绑定指定源端口段 + 空闲超时抛出 TimeoutError 而非断线返回 None
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        observed_peer_port: list[int] = []
+        done_evt = threading.Event()
+
+        def _ws_idle_server() -> None:
+            conn, addr = srv.accept()
+            try:
+                observed_peer_port.append(addr[1])
+                req = conn.recv(4096).decode("latin-1")
+                sec_key = ""
+                for line in req.splitlines():
+                    if line.lower().startswith("sec-websocket-key:"):
+                        sec_key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                done_evt.wait(timeout=2.0)
+            finally:
+                conn.close()
+                srv.close()
+
+        th = threading.Thread(target=_ws_idle_server, daemon=True)
+        th.start()
+        cli_sock = _ws_handshake(f"ws://127.0.0.1:{port}/devtools/browser/test", timeout=2.0, src_range=(59410, 59417))
+        try:
+            cli_sock.settimeout(0.15)
+            with self.assertRaises((TimeoutError, socket.timeout)):
+                _read_ws_frame(cli_sock)
+        finally:
+            done_evt.set()
+            cli_sock.close()
+        th.join(timeout=2.0)
+        self.assertEqual(len(observed_peer_port), 1)
+        self.assertTrue(59410 <= observed_peer_port[0] <= 59417)
 
 
 if __name__ == "__main__":

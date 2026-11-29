@@ -4,7 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
+
+# 在 QtWebEngine 初始化前注入低内存 Chromium 启动参数（纯本地桌面 UI 无需独立 GPU 进程与庞大缓存）
+os.environ.setdefault(
+    "QTWEBENGINE_CHROMIUM_FLAGS",
+    "--disable-gpu --renderer-process-limit=1 --disable-extensions "
+    "--disable-background-networking --disable-component-update "
+    "--disable-features=Translate,BackForwardCache,MediaRouter "
+    "--js-flags=--max-old-space-size=96",
+)
 
 from claude_iso.gui import launch_gui
 

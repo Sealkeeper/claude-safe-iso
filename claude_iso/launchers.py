@@ -695,14 +695,6 @@ def execute_launch(
         else set()
     )
 
-    proc = subprocess.Popen(
-        spec.command,
-        env=spec.env,
-        creationflags=creationflags,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
     if spec.cdp_port:
         start_cdp_timezone_guard(
             account_id=account.account_id,
@@ -710,6 +702,20 @@ def execute_launch(
             timezone=account.timezone,
             locale=account.language,
         )
+
+    try:
+        proc = subprocess.Popen(
+            spec.command,
+            env=spec.env,
+            creationflags=creationflags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        if spec.cdp_port:
+            stop_cdp_timezone_guard(account.account_id)
+        raise
 
     sandbox_verified = False
     sandbox_pids: list[int] = []

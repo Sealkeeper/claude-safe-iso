@@ -1793,11 +1793,33 @@
         btn.textContent = show ? "隐藏" : "显示";
       });
     });
+    // 通用按钮加载态（防止用户感觉点击无反馈或重复提交）
+    const setButtonLoading = (btn, loading, loadingText = "处理中…") => {
+      if (!btn) return;
+      if (loading) {
+        if (!btn.dataset.origHtml) btn.dataset.origHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.classList.add("is-loading");
+        btn.innerHTML = `<span class="btn-spinner" aria-hidden="true"></span>${esc(loadingText)}`;
+      } else {
+        btn.disabled = false;
+        btn.classList.remove("is-loading");
+        if (btn.dataset.origHtml) {
+          btn.innerHTML = btn.dataset.origHtml;
+          delete btn.dataset.origHtml;
+        }
+      }
+    };
+    state.setButtonLoading = setButtonLoading;
+
     // 保存账号（支持「仅保存」或「保存并自动试连锁定出口 IP 与地理时区」）
     $("btnCfgSave").addEventListener("click", () => {
+      const btn = $("btnCfgSave");
       const payload = buildAccountSavePayload();
       state.forceNextFormRefresh = true;
+      setButtonLoading(btn, true, "正在保存…");
       state.bridge?.saveAccount(JSON.stringify(payload), (resStr) => {
+        setButtonLoading(btn, false);
         const res = JSON.parse(resStr);
         if (res.ok) {
           state.accountFormDirty = false;
@@ -1810,24 +1832,32 @@
     });
 
     $("btnCfgSaveAndLock").addEventListener("click", () => {
+      const btnLock = $("btnCfgSaveAndLock");
+      const btnSave = $("btnCfgSave");
       const payload = buildAccountSavePayload();
       state.forceNextFormRefresh = true;
+      setButtonLoading(btnLock, true, "正在保存并探测 IP/时区…");
+      if (btnSave) btnSave.disabled = true;
       state.bridge?.saveAccount(JSON.stringify(payload), (resStr) => {
         const res = JSON.parse(resStr);
         if (!res.ok) {
+          setButtonLoading(btnLock, false);
+          if (btnSave) btnSave.disabled = false;
           showToast(res.error || "保存失败", "bad");
           return;
         }
         state.accountFormDirty = false;
-        showToast("已保存，正在试连并自动锁定真实出口 IP 与时区…", "info");
+        setButtonLoading(btnLock, true, "正在试连并锁定 IP/时区…");
         state.forceNextFormRefresh = true;
         callBridgeAction("probe_and_lock");
       });
     });
 
     $("btnTestExit").addEventListener("click", () => {
+      const btnTest = $("btnTestExit");
       const payload = buildAccountSavePayload();
       const box = $("exitTestResult");
+      setButtonLoading(btnTest, true, "测试出口中…");
       if (box) {
         box.dataset.accountId = payload.account_id;
         box.className = "exit-test-result testing";
@@ -1837,6 +1867,7 @@
       state.bridge?.saveAccount(JSON.stringify(payload), (resStr) => {
         const res = JSON.parse(resStr);
         if (!res.ok) {
+          setButtonLoading(btnTest, false);
           if (box) {
             box.className = "exit-test-result bad";
             box.innerHTML = `<div class="exit-test-title">配置校验未通过</div><div class="exit-test-sub">${esc(res.error || "保存失败")}</div>`;
@@ -1994,6 +2025,12 @@
       state.bridge.actionFinished.connect((jsonStr) => {
         setBusy(-1);
         const res = JSON.parse(jsonStr);
+        if (res.action === "probe_and_lock") {
+          state.setButtonLoading?.($("btnCfgSaveAndLock"), false);
+          if ($("btnCfgSave")) $("btnCfgSave").disabled = false;
+        } else if (res.action === "test_exit") {
+          state.setButtonLoading?.($("btnTestExit"), false);
+        }
         if (res.action === "launch" && res.detail?.blocked_by === "desktop_timezone") {
           openDesktopTzGateModal(res.detail);
         } else if (res.action === "set_windows_tz" && res.ok && state.pendingTzGate) {

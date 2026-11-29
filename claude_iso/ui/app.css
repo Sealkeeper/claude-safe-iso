@@ -2260,3 +2260,27 @@ input[type="checkbox"] {
 .tz-gate-list li {
   margin-bottom: 4px;
 }
+
+@keyframes btnSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.btn.is-loading {
+  opacity: 0.85;
+  cursor: wait;
+  pointer-events: none;
+}
+
+.btn-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  vertical-align: -2px;
+  margin-right: 6px;
+  animation: btnSpin 0.65s linear infinite;
+}
