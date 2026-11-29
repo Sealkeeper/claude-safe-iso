@@ -200,6 +200,10 @@ def _audit_to_dict(audit: AccountAudit) -> dict[str, Any]:
         "relay_pool_now": audit.relay_pool_now,
         "sandbox_mode": audit.sandbox_mode,
         "sandbox_active": audit.sandbox_active,
+        "sandbox_verified": audit.sandbox_verified,
+        "sandbox_box_pids": audit.sandbox_box_pids,
+        "sandbox_escape_pids": audit.sandbox_escape_pids,
+        "sandbox_warnings": [f.__dict__ for f in audit.sandbox_warnings],
         "cdp_guard": audit.cdp_guard,
         "kill_events": audit.kill_events,
         "last_kill_event": audit.last_kill_event,
@@ -344,6 +348,10 @@ class DesktopBridge(QObject):
             "path": sb["start_exe"],
             "ini_path": sb["ini_path"],
             "installer_path": sb["installer_path"],
+            "drv_running": sb.get("drv_running", False),
+            "svc_running": sb.get("svc_running", False),
+            "driver_healthy": sb.get("driver_healthy", False),
+            "driver_detail": sb.get("driver_detail", ""),
         }
         # 仅做微秒级目录探测，真正解析 270+ 节点推迟到点击「从 Clash Verge 选节点」时执行
         cv_dir = get_clash_verge_dir()
@@ -494,7 +502,17 @@ class DesktopBridge(QObject):
                 "desktop": {"ok": False, "name": "", "path": ""},
                 "chrome": {"ok": True, "name": "探测中…", "path": ""},
                 "edge": {"ok": False, "name": "", "path": ""},
-                "sandboxie": {"ok": False, "name": "", "path": "", "ini_path": "", "installer_path": ""},
+                "sandboxie": {
+                    "ok": False,
+                    "name": "",
+                    "path": "",
+                    "ini_path": "",
+                    "installer_path": "",
+                    "drv_running": True,
+                    "svc_running": True,
+                    "driver_healthy": True,
+                    "driver_detail": "探测中…",
+                },
                 "clash_verge": {"ok": False},
                 "local_proxy": {"ok": False, "scheme": "http", "host": "127.0.0.1", "port": 7897, "source": "", "reachable": False},
             }
@@ -1432,9 +1450,14 @@ class DesktopBridge(QObject):
                 names = []
                 for sp, rec in payload["launched"]:
                     names.append(sp.kind)
+                    sb_tag = (
+                        f" · 沙盒实测入笼 ({len(rec.get('sandbox_pids') or [])} 进程)"
+                        if rec.get("sandbox_verified")
+                        else ""
+                    )
                     self._emit_log(
                         "PASS",
-                        f"[{acc.account_id}] IP 锁死通过 ({chk.actual_ip}, {chk.loc}/{chk.colo})，已启动 {sp.kind} (PID {rec.get('pid')})",
+                        f"[{acc.account_id}] IP 锁死通过 ({chk.actual_ip}, {chk.loc}/{chk.colo})，已启动 {sp.kind} (PID {rec.get('pid')}){sb_tag}",
                     )
                 _finish(True, f"已启动 {', '.join(names)}（出口 {chk.actual_ip}）")
 

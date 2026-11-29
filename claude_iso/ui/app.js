@@ -426,15 +426,22 @@
     // 指标 3 & 六重安全隔离实测矩阵（读取真实运行态，绝不写死假状态）
     const tzSt = acc.tz_status || null;
     const critLeaks = audit
-      ? (audit.tcp_leaks?.length || 0) + (audit.udp_leaks || []).filter((f) => f.severity === "CRITICAL").length
+      ? (audit.tcp_leaks?.length || 0) +
+        (audit.udp_leaks || []).filter((f) => f.severity === "CRITICAL").length +
+        (audit.sandbox_warnings || []).filter((f) => f.severity === "CRITICAL").length
       : 0;
     const warnLeaks = audit
       ? (audit.tun_warnings?.length || 0) +
         (audit.udp_leaks || []).filter((f) => f.severity !== "CRITICAL").length +
-        (audit.mihomo_warnings?.length || 0)
+        (audit.mihomo_warnings?.length || 0) +
+        (audit.sandbox_warnings || []).filter((f) => f.severity !== "CRITICAL").length
       : 0;
 
-    const sbActiveReady = sbMode !== "process" && sbInstalled;
+    const sbInfo = state.data?.detected?.sandboxie || {};
+    const sbDriverOk = sbInfo.driver_healthy !== false;
+    const sbActiveReady = sbMode !== "process" && sbInstalled && sbDriverOk;
+    const sbEscapeCount = (audit?.sandbox_escape_pids || []).length;
+    const sbBoxPidsCount = (audit?.sandbox_box_pids || []).length;
     const tzGeoOk = Boolean(acc.cdp_timezone_override && !tzSt?.geo_mismatch);
     const killOn = Boolean(acc.kill_switch_enabled ?? true);
     const gStats = acc.guard_stats || { today: {}, total: {} };
@@ -459,11 +466,14 @@
     const shieldLayers = [
       {
         title: "1. 断线绝不跳国内",
-        level: sbActiveReady ? "ok" : "warn",
-        badge: sbActiveReady ? "内核实时封禁" : "基础隔离",
-        desc: sbActiveReady
-          ? `WFP 驱动级封死直连 · 代理掉线即断网，0 空窗绝不回退国内 IP`
-          : "建议安装 Sandboxie-Plus 开启 WFP 驱动级断线禁直连保护",
+        level: sbInstalled && !sbDriverOk ? "bad" : sbActiveReady ? "ok" : "warn",
+        badge: sbInstalled && !sbDriverOk ? "驱动未运行" : sbActiveReady ? "内核实时封禁" : "基础隔离",
+        desc:
+          sbInstalled && !sbDriverOk
+            ? esc(sbInfo.driver_detail || "SbieDrv/SbieSvc 未运行，已启用防裸奔拦截")
+            : sbActiveReady
+            ? "SbieDrv + WFP 运行中 · 策略核验失败即中止 · 掉线 0 空窗断网"
+            : "建议安装 Sandboxie-Plus 开启 WFP 驱动级断线禁直连保护",
       },
       {
         title: "2. 出口 IP 强锁防跳",
@@ -482,9 +492,17 @@
       },
       {
         title: "3. 物理防多号串号",
-        level: "ok",
-        badge: "独立沙盒",
-        desc: "独占浏览器与桌面数据 · 封禁宿主机目录 · 4px 色框防用混",
+        level: sbEscapeCount > 0 ? "bad" : "ok",
+        badge:
+          sbEscapeCount > 0
+            ? `沙盒逃逸 ×${sbEscapeCount}`
+            : audit?.sandbox_verified && sbBoxPidsCount > 0
+            ? `已实测入笼 (${sbBoxPidsCount} 进程)`
+            : "独立沙盒",
+        desc:
+          sbEscapeCount > 0
+            ? "检测到受管应用脱离沙盒运行，已触发严重风险告警"
+            : "独占浏览器与桌面数据 · 封禁宿主机目录 · 启动后反查入笼 · 4px 色框",
       },
       {
         title: "4. 时区与语言一致",

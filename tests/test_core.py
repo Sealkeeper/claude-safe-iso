@@ -1301,6 +1301,177 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertEqual(s1["today"]["ip_drifts"], 1)
             self.assertEqual(s1["total"]["kill_blocks"], 1)
 
+    def test_proxy_failure_never_falls_back_to_direct(self) -> None:
+        from unittest.mock import patch
+
+        from claude_iso.mihomo import build_mihomo_config
+        from claude_iso.sandboxie import render_sandboxie_section
+        from claude_iso.verifier import verify_account_egress
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            # 1) Mihomo 规则死守零 DIRECT / 禁 IPv6 / 强制远端 DNS
+            m_cfg = build_mihomo_config(acc1, app_cfg.global_cfg)
+            self.assertEqual(m_cfg["rules"], ["MATCH,CHAIN-acc1"])
+            self.assertFalse(m_cfg.get("ipv6", True))
+            self.assertTrue(m_cfg["dns"].get("respect-rules", False))
+
+            # 2a) 本地代理端口未监听时必须直接失败阻断，绝不直连放行
+            with patch("claude_iso.verifier.is_tcp_port_open", return_value=False):
+                res = verify_account_egress(acc1, app_cfg.global_cfg, state_store=store)
+            self.assertFalse(res.ok)
+            self.assertIsNone(res.actual_ip)
+            self.assertIn("未监听", res.reason)
+
+            # 2b) 即便本地端口开着但上游代理故障，也必须拦截而非回退直连
+            with patch("claude_iso.verifier.is_tcp_port_open", return_value=True):
+                res2 = verify_account_egress(acc1, app_cfg.global_cfg, state_store=store)
+            self.assertFalse(res2.ok)
+            self.assertIsNone(res2.actual_ip)
+
+            # 3) WFP 防火墙默认阻断规则始终存在
+            ini_txt = render_sandboxie_section(acc1, app_cfg.global_cfg)
+            self.assertIn("NetworkAccess=*,Block", ini_txt)
+
+    def test_sandboxie_fail_closed_and_containment_verification(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from claude_iso.launchers import _apply_sandbox_wrapper, execute_launch, LaunchSpec
+        from claude_iso.sandboxie import parse_sandboxie_listpids, verify_box_process_containment
+        from claude_iso.utils import LauncherError
+
+        # 1) Start.exe /listpids 解析边界
+        self.assertEqual(parse_sandboxie_listpids("2\n1234\n5678\n"), [1234, 5678])
+        self.assertEqual(parse_sandboxie_listpids("0\n"), [])
+        self.assertEqual(parse_sandboxie_listpids(""), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            fake_start = tmp / "Start.exe"
+            fake_ini = tmp / "SbieIni.exe"
+            fake_start.write_text("stub", encoding="utf-8")
+            fake_ini.write_text("stub", encoding="utf-8")
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            base_sb = {
+                "installed": True,
+                "start_exe": str(fake_start),
+                "sbie_ini_exe": str(fake_ini),
+                "ini_path": str(tmp / "Sandboxie.ini"),
+                "installer_path": "",
+                "drv_running": False,
+                "svc_running": False,
+                "driver_healthy": False,
+                "driver_detail": "SbieDrv 未运行",
+            }
+
+            # 2a) 驱动不健康时直接 Fail-Closed 抛错中止
+            with patch("claude_iso.launchers.detect_sandboxie", return_value=dict(base_sb)):
+                with self.assertRaises(LauncherError):
+                    _apply_sandbox_wrapper(acc1, app_cfg.global_cfg, ["chrome.exe"], dry_run=False)
+
+            healthy_sb = {**base_sb, "drv_running": True, "svc_running": True, "driver_healthy": True, "driver_detail": "OK"}
+
+            # 2b) 策略写入失败时直接中止启动
+            with patch("claude_iso.launchers.detect_sandboxie", return_value=healthy_sb), patch(
+                "claude_iso.launchers.ensure_sandboxie_box",
+                return_value={"installed": True, "applied": False, "detail": "写入拒绝"},
+            ):
+                with self.assertRaises(LauncherError):
+                    _apply_sandbox_wrapper(acc1, app_cfg.global_cfg, ["chrome.exe"], dry_run=False)
+
+            # 2c) WFP 实时核验不通过时直接中止启动
+            with patch("claude_iso.launchers.detect_sandboxie", return_value=healthy_sb), patch(
+                "claude_iso.launchers.ensure_sandboxie_box",
+                return_value={"installed": True, "applied": True, "detail": "ok"},
+            ), patch(
+                "claude_iso.launchers.verify_sandboxie_wfp_rules",
+                return_value={"ok": False, "reason": "缺少 *,Block"},
+            ):
+                with self.assertRaises(LauncherError):
+                    _apply_sandbox_wrapper(acc1, app_cfg.global_cfg, ["chrome.exe"], dry_run=False)
+
+            # 3) 入笼轮询成功 / 超时逻辑 + execute_launch 启动后未进沙盒清理中止
+            with patch("claude_iso.sandboxie.list_sandboxie_box_pids", side_effect=[[], [4321]]):
+                ok_res = verify_box_process_containment("Box1", fake_start, timeout_sec=1.0, poll_interval=0.01)
+                self.assertTrue(ok_res["verified"])
+                self.assertEqual(ok_res["pids"], [4321])
+
+            class _FakeProc:
+                pid = 7777
+
+            spec = LaunchSpec(
+                kind="chrome",
+                command=[str(fake_start), "/box:ClaudeIso_acc1", "chrome.exe"],
+                env=dict(os.environ),
+                profile_dir=None,
+                sandbox_active=True,
+                sandbox_name="ClaudeIso_acc1",
+            )
+            with patch("claude_iso.launchers.subprocess.Popen", return_value=_FakeProc()), patch(
+                "claude_iso.launchers.verify_box_process_containment",
+                return_value={"verified": False, "pids": [], "detail": "未在沙盒检测到进程"},
+            ), patch("claude_iso.launchers.terminate_pid") as m_term, patch(
+                "claude_iso.launchers.terminate_sandboxie_box"
+            ) as m_tbox:
+                with self.assertRaises(LauncherError):
+                    execute_launch(acc1, spec, store)
+                m_term.assert_called_once()
+                m_tbox.assert_called_once()
+
+    def test_sandbox_escape_detection_in_monitor(self) -> None:
+        from claude_iso.monitor import ProcInfo, audit_account_connections
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            procs = {
+                1001: ProcInfo(pid=1001, ppid=1, name="Start.exe", cmdline="Start.exe /box:ClaudeIso_acc1 chrome.exe"),
+                1002: ProcInfo(pid=1002, ppid=1001, name="chrome.exe", cmdline="chrome.exe --app=https://claude.ai"),
+            }
+            state = {"apps": [{"kind": "chrome", "pid": 1001, "sandbox_active": True}], "kill_events": []}
+
+            # 1) 受管 chrome.exe 不在 sandbox_box_pids 内 -> 触发 CRITICAL SANDBOX_ESCAPE
+            audit_bad = audit_account_connections(
+                account=acc1,
+                global_cfg=app_cfg.global_cfg,
+                state=state,
+                mihomo_status={"running": False, "pid": None},
+                connections=[],
+                procs=procs,
+                sandbox_box_pids={9999},
+            )
+            self.assertTrue(audit_bad.has_critical_leak)
+            self.assertEqual(audit_bad.sandbox_escape_pids, [1002])
+            self.assertFalse(audit_bad.sandbox_verified)
+            self.assertEqual(audit_bad.sandbox_warnings[0].category, "SANDBOX_ESCAPE")
+
+            # 2) 受管 chrome.exe 在 sandbox_box_pids 内（忽略 Start.exe 包装器）-> sandbox_verified=True 无告警
+            audit_ok = audit_account_connections(
+                account=acc1,
+                global_cfg=app_cfg.global_cfg,
+                state=state,
+                mihomo_status={"running": False, "pid": None},
+                connections=[],
+                procs=procs,
+                sandbox_box_pids={1002},
+            )
+            self.assertFalse(audit_ok.has_critical_leak)
+            self.assertEqual(audit_ok.sandbox_escape_pids, [])
+            self.assertTrue(audit_ok.sandbox_verified)
+
 
 if __name__ == "__main__":
     unittest.main()

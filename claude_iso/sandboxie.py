@@ -5,11 +5,95 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 from .config import AccountConfig, GlobalConfig
 from .utils import PROJECT_ROOT, ensure_dir
+
+
+def _query_win_service_running(service_name: str) -> bool:
+    """毫秒级查询 Windows 服务/内核驱动是否处于 SERVICE_RUNNING(4) 状态（零子进程开销）。"""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        SC_MANAGER_CONNECT = 0x0001  # noqa: N806
+        SERVICE_QUERY_STATUS = 0x0004  # noqa: N806
+        SERVICE_RUNNING = 4  # noqa: N806
+
+        class _SERVICE_STATUS(ctypes.Structure):
+            _fields_ = [
+                ("dwServiceType", wt.DWORD),
+                ("dwCurrentState", wt.DWORD),
+                ("dwControlsAccepted", wt.DWORD),
+                ("dwWin32ExitCode", wt.DWORD),
+                ("dwServiceSpecificExitCode", wt.DWORD),
+                ("dwCheckPoint", wt.DWORD),
+                ("dwWaitHint", wt.DWORD),
+            ]
+
+        adv = ctypes.windll.advapi32
+        adv.OpenSCManagerW.restype = wt.HANDLE
+        adv.OpenServiceW.restype = wt.HANDLE
+        scm = adv.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+        if not scm:
+            raise OSError("OpenSCManagerW failed")
+        try:
+            svc = adv.OpenServiceW(scm, service_name, SERVICE_QUERY_STATUS)
+            if not svc:
+                return False
+            try:
+                st = _SERVICE_STATUS()
+                if adv.QueryServiceStatus(svc, ctypes.byref(st)):
+                    return int(st.dwCurrentState) == SERVICE_RUNNING
+                return False
+            finally:
+                adv.CloseServiceHandle(svc)
+        finally:
+            adv.CloseServiceHandle(scm)
+    except Exception:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            res = subprocess.run(
+                ["sc.exe", "query", service_name],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=4,
+                creationflags=creationflags,
+            )
+            return "RUNNING" in (res.stdout or "").upper()
+        except Exception:
+            return False
+
+
+def check_sandboxie_driver_health() -> dict[str, Any]:
+    """校验 Sandboxie 内核驱动 SbieDrv 与系统服务 SbieSvc 是否均处于 RUNNING 状态。"""
+    if os.name != "nt":
+        return {"drv_running": False, "svc_running": False, "healthy": False, "detail": "非 Windows 环境"}
+    drv_ok = _query_win_service_running("SbieDrv")
+    svc_ok = _query_win_service_running("SbieSvc")
+    healthy = bool(drv_ok and svc_ok)
+    if healthy:
+        detail = "SbieDrv 内核驱动与 SbieSvc 服务均运行正常"
+    elif not drv_ok and not svc_ok:
+        detail = "SbieDrv 驱动与 SbieSvc 服务均未运行（请先启动 Sandboxie-Plus 或重启电脑）"
+    elif not drv_ok:
+        detail = "SbieDrv 内核驱动未运行（WFP 硬隔离无法生效）"
+    else:
+        detail = "SbieSvc 服务未运行（无法写入/重载沙盒策略）"
+    return {
+        "drv_running": drv_ok,
+        "svc_running": svc_ok,
+        "healthy": healthy,
+        "detail": detail,
+    }
 
 
 def _detect_installer_path() -> str:
@@ -72,12 +156,21 @@ def detect_sandboxie(global_cfg: GlobalConfig) -> dict[str, Any]:
         else:
             ini_path = win_dir / "Sandboxie.ini"
 
+    driver = (
+        check_sandboxie_driver_health()
+        if start_exe is not None
+        else {"drv_running": False, "svc_running": False, "healthy": False, "detail": "未安装 Sandboxie-Plus"}
+    )
     return {
         "installed": start_exe is not None,
         "start_exe": str(start_exe) if start_exe else "",
         "sbie_ini_exe": str(sbie_ini_exe) if sbie_ini_exe else "",
         "ini_path": str(ini_path) if ini_path else "",
         "installer_path": "" if start_exe is not None else _detect_installer_path(),
+        "drv_running": driver["drv_running"],
+        "svc_running": driver["svc_running"],
+        "driver_healthy": driver["healthy"],
+        "driver_detail": driver["detail"],
     }
 
 
@@ -238,6 +331,122 @@ def ensure_sandboxie_box(
         "box_name": box_name,
         "snippet_path": str(snippet_path),
         "detail": f"已实时写入并重载沙盒 [{box_name}]（WFP 仅放行 127.0.0.1:{account.mihomo_port}）。",
+    }
+
+
+def verify_sandboxie_wfp_rules(
+    box_name: str,
+    sbie_ini_exe: Path | str,
+    expected_port: int,
+) -> dict[str, Any]:
+    """向 SbieIni.exe 实时反查已生效的 WFP 策略，确保 NetworkEnableWFP=y、*,Block 与专属端口无遗漏。"""
+    ini_bin = Path(sbie_ini_exe)
+    if not ini_bin.is_file():
+        return {"ok": False, "wfp_enabled": False, "rules": [], "reason": "未找到 SbieIni.exe，无法核验已生效的 WFP 策略"}
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+    def _q(key: str) -> tuple[int, list[str]]:
+        res = subprocess.run(
+            [str(ini_bin), "query", box_name, key],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+            creationflags=creationflags,
+        )
+        lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        return res.returncode, lines
+
+    rc_wfp, wfp_vals = _q("NetworkEnableWFP")
+    if rc_wfp != 0 or not any(v.lower() == "y" for v in wfp_vals):
+        return {"ok": False, "wfp_enabled": False, "rules": [], "reason": f"沙盒 [{box_name}] 未启用 NetworkEnableWFP=y"}
+
+    rc_net, net_vals = _q("NetworkAccess")
+    if rc_net != 0 or not net_vals:
+        return {"ok": False, "wfp_enabled": True, "rules": [], "reason": f"沙盒 [{box_name}] 缺少 NetworkAccess 规则"}
+
+    has_default_block = any(v.replace(" ", "").lower() == "*,block" for v in net_vals)
+    port_token = f"port={expected_port};"
+    has_expected_port = any(
+        "127.0.0.1" in v and port_token in v.lower() and "allow" in v.lower()
+        for v in net_vals
+    )
+    if not has_default_block:
+        return {"ok": False, "wfp_enabled": True, "rules": net_vals, "reason": f"沙盒 [{box_name}] 缺少默认阻断规则 NetworkAccess=*,Block"}
+    if not has_expected_port:
+        return {"ok": False, "wfp_enabled": True, "rules": net_vals, "reason": f"沙盒 [{box_name}] 未放行专属代理端口 127.0.0.1:{expected_port}"}
+
+    return {
+        "ok": True,
+        "wfp_enabled": True,
+        "rules": net_vals,
+        "reason": f"WFP 实时核验通过（默认 *,Block，仅放行 :{expected_port}）",
+    }
+
+
+def parse_sandboxie_listpids(output: str) -> list[int]:
+    """解析 `Start.exe /box:<name> /listpids` 输出（首行为进程数量，后续每行为一个 PID）。"""
+    nums: list[int] = []
+    for raw in (output or "").splitlines():
+        token = raw.strip()
+        if token.isdigit():
+            nums.append(int(token))
+    if not nums:
+        return []
+    count = nums[0]
+    if count <= 0:
+        return []
+    return [pid for pid in nums[1 : 1 + count] if pid > 0]
+
+
+def list_sandboxie_box_pids(box_name: str, start_exe: Path | str) -> list[int]:
+    """查询指定 Sandboxie 沙盒内当前正在运行的全部进程 PID。"""
+    exe = Path(start_exe)
+    if not exe.is_file():
+        return []
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        res = subprocess.run(
+            [str(exe), f"/box:{box_name}", "/listpids"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5,
+            creationflags=creationflags,
+        )
+        if res.returncode != 0:
+            return []
+        return parse_sandboxie_listpids(res.stdout)
+    except Exception:
+        return []
+
+
+def verify_box_process_containment(
+    box_name: str,
+    start_exe: Path | str,
+    timeout_sec: float = 5.0,
+    poll_interval: float = 0.2,
+) -> dict[str, Any]:
+    """启动后实测反查指定沙盒内是否存在活跃进程，确认目标应用真正落入沙盒隔离。"""
+    deadline = time.monotonic() + max(0.2, timeout_sec)
+    last_pids: list[int] = []
+    while time.monotonic() <= deadline:
+        last_pids = list_sandboxie_box_pids(box_name, start_exe)
+        if last_pids:
+            return {
+                "verified": True,
+                "pids": last_pids,
+                "detail": f"已实测确认 {len(last_pids)} 个进程落入沙盒 [{box_name}]",
+            }
+        time.sleep(poll_interval)
+    return {
+        "verified": False,
+        "pids": [],
+        "detail": f"等待 {timeout_sec:.1f}s 后未在沙盒 [{box_name}] 内检测到目标进程",
     }
 
 

@@ -11,11 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .cdp_guard import start_cdp_timezone_guard
+from .cdp_guard import start_cdp_timezone_guard, stop_cdp_timezone_guard
 from .config import AccountConfig, GlobalConfig
 from .sandboxie import (
     detect_sandboxie,
     ensure_sandboxie_box,
+    terminate_sandboxie_box,
+    verify_box_process_containment,
+    verify_sandboxie_wfp_rules,
     wrap_command_with_sandboxie,
 )
 from .utils import (
@@ -25,6 +28,7 @@ from .utils import (
     ensure_dir,
     now_iso,
     resolve_binary,
+    terminate_pid,
 )
 
 
@@ -198,13 +202,29 @@ def _apply_sandbox_wrapper(
     if sb["installed"] and sb["start_exe"]:
         notes: list[str] = []
         if not dry_run:
+            if not sb.get("driver_healthy"):
+                raise LauncherError(
+                    f"Sandboxie 内核驱动未运行，已中止启动防裸奔："
+                    f"{sb.get('driver_detail') or 'SbieDrv/SbieSvc 未就绪'}"
+                )
             apply_res = ensure_sandboxie_box(
                 account,
                 global_cfg,
                 workspace_dir=workspace_dir,
                 apply_live=True,
             )
+            if not apply_res.get("applied"):
+                raise LauncherError(
+                    f"沙盒 [{box_name}] WFP 策略写入失败，已中止启动防裸奔：{apply_res.get('detail')}"
+                )
             notes.append(str(apply_res["detail"]))
+            if sb.get("sbie_ini_exe"):
+                wfp_chk = verify_sandboxie_wfp_rules(box_name, sb["sbie_ini_exe"], account.mihomo_port)
+                if not wfp_chk.get("ok"):
+                    raise LauncherError(
+                        f"沙盒 [{box_name}] WFP 实时核验未通过，已中止启动：{wfp_chk.get('reason')}"
+                    )
+                notes.append(str(wfp_chk["reason"]))
         else:
             notes.append(f"将启用 Sandboxie-Plus WFP 沙盒 [{box_name}]")
         wrapped = wrap_command_with_sandboxie(cmd, box_name, sb["start_exe"])
@@ -671,6 +691,30 @@ def execute_launch(
             timezone=account.timezone,
             locale=account.language,
         )
+
+    sandbox_verified = False
+    sandbox_pids: list[int] = []
+    if (
+        spec.sandbox_active
+        and spec.sandbox_name
+        and spec.command
+        and Path(spec.command[0]).name.lower() == "start.exe"
+    ):
+        containment = verify_box_process_containment(
+            spec.sandbox_name,
+            spec.command[0],
+            timeout_sec=5.0,
+        )
+        if not containment["verified"]:
+            stop_cdp_timezone_guard(account.account_id)
+            terminate_pid(proc.pid, include_tree=True)
+            terminate_sandboxie_box(spec.sandbox_name, spec.command[0])
+            raise LauncherError(
+                f"启动后沙盒入笼核验失败：{containment['detail']}，已中止启动防裸奔。"
+            )
+        sandbox_verified = True
+        sandbox_pids = list(containment["pids"])
+
     record = {
         "kind": spec.kind,
         "pid": proc.pid,
@@ -679,6 +723,8 @@ def execute_launch(
         "wsl_distro": spec.wsl_distro,
         "sandbox_active": spec.sandbox_active,
         "sandbox_name": spec.sandbox_name,
+        "sandbox_verified": sandbox_verified,
+        "sandbox_pids": sandbox_pids,
         "cdp_port": spec.cdp_port,
         "started_at": now_iso(),
     }

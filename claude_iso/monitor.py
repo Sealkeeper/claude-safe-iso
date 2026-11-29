@@ -16,7 +16,7 @@ from typing import Any
 from .cdp_guard import get_cdp_guard_status, stop_cdp_timezone_guard
 from .config import AccountConfig, AppConfig, GlobalConfig
 from .mihomo import fetch_mihomo_controller_snapshot, get_mihomo_status, stop_mihomo
-from .sandboxie import detect_sandboxie, terminate_sandboxie_box
+from .sandboxie import detect_sandboxie, list_sandboxie_box_pids, terminate_sandboxie_box
 from .utils import StateStore, now_iso, terminate_pid
 from .verifier import verify_account_egress
 
@@ -126,13 +126,23 @@ class AccountAudit:
     relay_pool_now: str | None = None
     sandbox_mode: str = "auto"
     sandbox_active: bool = False
+    sandbox_verified: bool = False
+    sandbox_box_pids: list[int] = field(default_factory=list)
+    sandbox_escape_pids: list[int] = field(default_factory=list)
+    sandbox_warnings: list[LeakFinding] = field(default_factory=list)
     cdp_guard: dict[str, Any] = field(default_factory=dict)
     kill_events: list[dict[str, Any]] = field(default_factory=list)
     last_kill_event: dict[str, Any] | None = None
 
     @property
     def all_findings(self) -> list[LeakFinding]:
-        return [*self.tcp_leaks, *self.udp_leaks, *self.tun_warnings, *self.mihomo_warnings]
+        return [
+            *self.tcp_leaks,
+            *self.udp_leaks,
+            *self.tun_warnings,
+            *self.mihomo_warnings,
+            *self.sandbox_warnings,
+        ]
 
     @property
     def has_critical_leak(self) -> bool:
@@ -520,6 +530,7 @@ def audit_account_connections(
     running_containers: set[str] | None = None,
     relay_ips_override: set[str] | None = None,
     controller_snapshot: dict[str, Any] | None = None,
+    sandbox_box_pids: set[int] | None = None,
 ) -> AccountAudit:
     """对单个账号执行进程归属、netstat 防漏（含 TUN Fake-IP 识别）与 Mihomo 链路审计。"""
     mihomo_pids, app_pids = discover_account_pids(account, global_cfg, state, procs)
@@ -559,6 +570,37 @@ def audit_account_connections(
         cdp_guard=get_cdp_guard_status(account.account_id),
         kill_events=list(state.get("kill_events") or []),
     )
+
+    if sandbox_box_pids is not None:
+        audit.sandbox_box_pids = sorted(sandbox_box_pids)
+        if sb_active and app_pids:
+            escaped: list[int] = []
+            for pid in sorted(app_pids):
+                proc_obj = procs.get(pid)
+                pname = proc_obj.name.lower() if proc_obj else ""
+                if pname == "start.exe":
+                    continue
+                if pid not in sandbox_box_pids:
+                    escaped.append(pid)
+                    audit.sandbox_warnings.append(
+                        LeakFinding(
+                            account_id=account.account_id,
+                            severity="CRITICAL",
+                            category="SANDBOX_ESCAPE",
+                            pid=pid,
+                            process_name=proc_obj.name if proc_obj else f"pid:{pid}",
+                            proto="PROC",
+                            local_addr="-",
+                            remote_addr=account.sandbox_name or f"ClaudeIso_{account.account_id}",
+                            state="OUTSIDE_SANDBOX",
+                            reason="受管隔离应用未运行在指定 Sandboxie 沙盒内（存在逃逸或裸奔风险）",
+                        )
+                    )
+            audit.sandbox_escape_pids = escaped
+            if not escaped and sandbox_box_pids:
+                audit.sandbox_verified = True
+        elif sb_active and sandbox_box_pids:
+            audit.sandbox_verified = True
 
     if relay_ips_override is not None:
         relay_ips = relay_ips_override
@@ -798,6 +840,7 @@ def collect_all_audits(
     connections = collect_netstat_connections() if any_active else []
     procs = snapshot_processes() if any_active else {}
     containers = _list_running_docker_containers() if need_docker_check else set()
+    sb_info = detect_sandboxie(app_cfg.global_cfg) if any_active else {"installed": False, "start_exe": ""}
     audits: list[AccountAudit] = []
 
     for acc_id, account in app_cfg.accounts.items():
@@ -821,6 +864,17 @@ def collect_all_audits(
                 group_name=f"CHAIN-{account.account_id}",
             )
 
+        box_pids: set[int] | None = None
+        if (
+            any_active
+            and sb_info.get("installed")
+            and sb_info.get("start_exe")
+            and account.sandbox_mode != "process"
+            and (mihomo_st["running"] or bool(state.get("apps")))
+        ):
+            box_name = account.sandbox_name or f"ClaudeIso_{account.account_id}"
+            box_pids = set(list_sandboxie_box_pids(box_name, sb_info["start_exe"]))
+
         audit = audit_account_connections(
             account=account,
             global_cfg=app_cfg.global_cfg,
@@ -830,6 +884,7 @@ def collect_all_audits(
             procs=procs,
             running_containers=containers,
             controller_snapshot=ctrl_snap,
+            sandbox_box_pids=box_pids,
         )
         if enforce_kill:
             enforce_kill_switch(account, audit, app_cfg.global_cfg, state_store)
