@@ -179,6 +179,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 extra_args=extra_args,
                 dry_run=args.dry_run,
                 app_mode=(target == "webapp"),
+                other_account_ids=list(app_cfg.accounts.keys()),
             )
         )
     elif target == "desktop":
@@ -188,6 +189,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 app_cfg.global_cfg,
                 extra_args=extra_args,
                 dry_run=args.dry_run,
+                other_account_ids=list(app_cfg.accounts.keys()),
             )
         )
     elif target == "code":
@@ -200,6 +202,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
                     workdir_override=args.workdir,
                     extra_args=extra_args,
                     dry_run=args.dry_run,
+                    other_account_ids=list(app_cfg.accounts.keys()),
                 )
             )
         elif backend == "docker":
@@ -232,9 +235,17 @@ def _cmd_start(args: argparse.Namespace) -> int:
                 url_override=args.url,
                 dry_run=args.dry_run,
                 app_mode=True,
+                other_account_ids=list(app_cfg.accounts.keys()),
             )
         )
-        specs.append(build_claude_desktop_spec(acc, app_cfg.global_cfg, dry_run=args.dry_run))
+        specs.append(
+            build_claude_desktop_spec(
+                acc,
+                app_cfg.global_cfg,
+                dry_run=args.dry_run,
+                other_account_ids=list(app_cfg.accounts.keys()),
+            )
+        )
     else:
         raise LauncherError(f"未知启动目标：{target}")
 
@@ -376,12 +387,13 @@ def _cmd_import_clash(args: argparse.Namespace) -> int:
 def _cmd_sandbox_config(args: argparse.Namespace) -> int:
     app_cfg = _load_app_cfg(args)
     acc = app_cfg.get_account(args.account)
+    all_ids = list(app_cfg.accounts.keys())
     if args.apply:
-        res = ensure_sandboxie_box(acc, app_cfg.global_cfg, apply_live=True)
+        res = ensure_sandboxie_box(acc, app_cfg.global_cfg, apply_live=True, other_account_ids=all_ids)
         print(f"[{'OK' if res['applied'] else 'TIP'}] {res['detail']}")
         print(f"片段路径：{res['snippet_path']}")
     else:
-        print(render_sandboxie_section(acc, app_cfg.global_cfg))
+        print(render_sandboxie_section(acc, app_cfg.global_cfg, other_account_ids=all_ids))
     return 0
 
 

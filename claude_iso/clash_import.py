@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from .config import ConfigError, parse_env_file
+from .config import ConfigError, account_env_prefix, parse_env_file
 from .config_editor import _atomic_write_text_validated, _load_raw_yaml
 
 # 优先使用 libyaml C 加速解析器，大幅降低大订阅文件解析耗时
@@ -287,7 +287,7 @@ def import_clash_node_to_account(
     if acc_id not in accounts or not isinstance(accounts[acc_id], dict):
         raise ConfigError(f"未找到账号 '{acc_id}'")
     acc_block = accounts[acc_id]
-    acc_prefix = acc_id.upper()
+    acc_prefix = account_env_prefix(acc_id)
 
     if role_norm == "relay":
         node_cfg, sec_updates = extract_node_with_secrets(selected, f"{acc_prefix}_RELAY")

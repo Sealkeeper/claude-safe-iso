@@ -11,7 +11,14 @@ from typing import Any
 
 import yaml
 
-from .config import ACCOUNT_ID_RE, HEX_COLOR_RE, ConfigError, load_config, parse_env_file
+from .config import (
+    ACCOUNT_ID_RE,
+    HEX_COLOR_RE,
+    ConfigError,
+    account_env_prefix,
+    load_config,
+    parse_env_file,
+)
 
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
 _CONFIG_WRITE_LOCK = threading.RLock()
@@ -192,7 +199,7 @@ def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
 
 def read_account_secret_values(account_id: str, secrets_path: Path) -> dict[str, str]:
     """读取指定账号在 secrets.env 中的当前密钥值。"""
-    prefix = f"{account_id.upper()}_"
+    prefix = f"{account_env_prefix(account_id)}_"
     env_map = parse_env_file(secrets_path)
     return {
         "relay_server": env_map.get(f"{prefix}RELAY_SERVER", ""),
@@ -248,7 +255,7 @@ def save_account_profile(
     if not ACCOUNT_ID_RE.match(acc_id):
         raise ConfigError(f"账号 ID 仅允许字母/数字/_/-：{acc_id!r}")
 
-    prefix = acc_id.upper()
+    prefix = account_env_prefix(acc_id)
     relay_type = str(profile["relay_type"]).strip().lower()
     exit_type = str(profile["exit_type"]).strip().lower()
 
@@ -505,7 +512,7 @@ def remove_account_secret_keys(
     """从 config/secrets.env 中清理指定账号前缀的 RELAY/EXIT 密钥条目（跳过仍被引用的键，不留垃圾）。"""
     if not secrets_path.is_file():
         return 0
-    prefix = account_id.strip().upper()
+    prefix = account_env_prefix(account_id)
     key_pat = re.compile(rf"^{re.escape(prefix)}_(?:RELAY|EXIT)(?:_|$)")
     protected = {k.upper() for k in (keep_keys or set())}
     with _CONFIG_WRITE_LOCK:

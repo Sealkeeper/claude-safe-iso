@@ -25,6 +25,14 @@ def default_accent_color(index: int) -> str:
     return ACCENT_COLOR_PALETTE[index % len(ACCENT_COLOR_PALETTE)]
 
 
+def account_env_prefix(account_id: str) -> str:
+    """将账号 ID 规范化为合法的 secrets.env 环境变量前缀（兼容连字符与数字开头）。"""
+    norm = re.sub(r"[^A-Za-z0-9_]", "_", account_id.strip()).upper()
+    if norm and norm[0].isdigit():
+        norm = f"ACC_{norm}"
+    return norm
+
+
 class ConfigError(LauncherError):
     """配置或密钥错误。"""
 
@@ -365,6 +373,7 @@ def load_config(
 
     used_ports: dict[int, str] = {}
     used_acc_ids_lower: dict[str, str] = {}
+    used_env_prefixes: dict[str, str] = {}
     used_sandbox_names_lower: dict[str, str] = {}
     accounts: dict[str, AccountConfig] = {}
 
@@ -378,6 +387,12 @@ def load_config(
                 f"账号 ID 大小写冲突（Windows 目录与沙盒名不区分大小写）：{acc_id!r} 与 {used_acc_ids_lower[acc_key_lower]!r} 会共用同一隔离目录。"
             )
         used_acc_ids_lower[acc_key_lower] = acc_id
+        env_prefix = account_env_prefix(acc_id)
+        if env_prefix in used_env_prefixes:
+            raise ConfigError(
+                f"账号密钥前缀冲突：{acc_id!r} 与 {used_env_prefixes[env_prefix]!r} 都会映射到 secrets.env 前缀 {env_prefix}_*，请改用不同账号 ID。"
+            )
+        used_env_prefixes[env_prefix] = acc_id
         if not isinstance(raw_acc, dict):
             raise ConfigError(f"账号 {acc_id} 配置必须为映射结构。")
 

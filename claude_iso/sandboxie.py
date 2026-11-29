@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .cdp_guard import cdp_client_port_range
 from .config import AccountConfig, GlobalConfig
@@ -179,11 +179,13 @@ def build_sandboxie_entries(
     account: AccountConfig,
     global_cfg: GlobalConfig,
     workspace_dir: Path | None = None,
+    other_account_ids: Iterable[str] | None = None,
 ) -> tuple[str, list[tuple[str, str, bool]]]:
     """返回 (box_name, [(key, value, is_append), ...])，用于 WFP 防漏与配置文件渲染。"""
     box_name = account.sandbox_name or f"ClaudeIso_{account.account_id}"
     border_hex = account.accent_color or "#D97757"
-    acc_profile_root = (global_cfg.runtime_dir / "profiles" / account.account_id).resolve()
+    profiles_root = (global_cfg.runtime_dir / "profiles").resolve()
+    acc_profile_root = (profiles_root / account.account_id).resolve()
 
     entries: list[tuple[str, str, bool]] = [
         ("Enabled", "y", False),
@@ -217,18 +219,41 @@ def build_sandboxie_entries(
         ws_resolved = workspace_dir.resolve()
         entries.append(("OpenFilePath", f"{ws_resolved}\\*", True))
 
-    # 封堵宿主机默认浏览器、Claude 个人配置以及本项目密钥/代理配置目录，彻底防止串号与越权读凭据
+    # 封堵宿主机默认浏览器、Claude/SSH 凭据以及本项目密钥/代理/运行态目录，彻底防止串号与越权读凭据
     project_cfg_dir = str((PROJECT_ROOT / "config").resolve())
     mihomo_runtime_dir = str((global_cfg.runtime_dir / "mihomo").resolve())
-    for closed in (
+    state_runtime_dir = str((global_cfg.runtime_dir / "state").resolve())
+    closed_paths: list[str] = [
         r"%LOCALAPPDATA%\Google\Chrome\User Data",
         r"%LOCALAPPDATA%\Microsoft\Edge\User Data",
         r"%APPDATA%\Claude",
         r"%LOCALAPPDATA%\Claude",
         r"%USERPROFILE%\.claude",
+        r"%USERPROFILE%\.ssh",
         project_cfg_dir,
         mihomo_runtime_dir,
-    ):
+        state_runtime_dir,
+    ]
+    # 逐一封禁其他账号的 Profile 目录（注意：不可封禁父目录 runtime/profiles，否则 ClosedFilePath 会覆盖自身 OpenFilePath）
+    self_lower = account.account_id.strip().lower()
+    sibling_names: dict[str, str] = {}
+    if profiles_root.is_dir():
+        try:
+            for child in sorted(profiles_root.iterdir(), key=lambda p: p.name.lower()):
+                if child.is_dir():
+                    low = child.name.lower()
+                    if low != self_lower:
+                        sibling_names[low] = child.name
+        except OSError:
+            pass
+    for other_id in other_account_ids or ():
+        cleaned = str(other_id or "").strip()
+        if cleaned and cleaned.lower() != self_lower:
+            sibling_names.setdefault(cleaned.lower(), cleaned)
+    for _, sib_name in sorted(sibling_names.items()):
+        closed_paths.append(str((profiles_root / sib_name).resolve()))
+
+    for closed in closed_paths:
         entries.append(("ClosedFilePath", closed, True))
 
     return box_name, entries
@@ -238,9 +263,15 @@ def render_sandboxie_section(
     account: AccountConfig,
     global_cfg: GlobalConfig,
     workspace_dir: Path | None = None,
+    other_account_ids: Iterable[str] | None = None,
 ) -> str:
     """渲染指定账号的 Sandboxie-Plus WFP 配置片段（含全局内核 WFP 开关 [GlobalSettings]）。"""
-    box_name, entries = build_sandboxie_entries(account, global_cfg, workspace_dir=workspace_dir)
+    box_name, entries = build_sandboxie_entries(
+        account,
+        global_cfg,
+        workspace_dir=workspace_dir,
+        other_account_ids=other_account_ids,
+    )
     lines = [
         f"# 自动生成 WFP 硬隔离沙盒配置 | account={account.account_id} | mihomo=127.0.0.1:{account.mihomo_port}",
         "[GlobalSettings]",
@@ -257,12 +288,18 @@ def write_sandboxie_snippet(
     account: AccountConfig,
     global_cfg: GlobalConfig,
     workspace_dir: Path | None = None,
+    other_account_ids: Iterable[str] | None = None,
 ) -> Path:
     """将 Sandboxie INI 配置片段落盘到 runtime/sandboxie/<acc>.ini。"""
     out_dir = ensure_dir(global_cfg.runtime_dir / "sandboxie")
     snippet_path = out_dir / f"{account.account_id}.ini"
     snippet_path.write_text(
-        render_sandboxie_section(account, global_cfg, workspace_dir=workspace_dir),
+        render_sandboxie_section(
+            account,
+            global_cfg,
+            workspace_dir=workspace_dir,
+            other_account_ids=other_account_ids,
+        ),
         encoding="utf-8",
     )
     return snippet_path
@@ -274,17 +311,28 @@ def ensure_sandboxie_box(
     workspace_dir: Path | None = None,
     apply_live: bool = True,
     force_rewrite: bool = False,
+    other_account_ids: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """生成 Sandboxie 配置片段，并在规则变更或未生效时才实时写入并校验 /reload（避免每次启动重复 19 次外部调用）。"""
     out_dir = ensure_dir(global_cfg.runtime_dir / "sandboxie")
     snippet_path = out_dir / f"{account.account_id}.ini"
     prev_snippet = snippet_path.read_text(encoding="utf-8", errors="replace") if snippet_path.is_file() else ""
-    new_snippet = render_sandboxie_section(account, global_cfg, workspace_dir=workspace_dir)
+    new_snippet = render_sandboxie_section(
+        account,
+        global_cfg,
+        workspace_dir=workspace_dir,
+        other_account_ids=other_account_ids,
+    )
     if new_snippet != prev_snippet:
         snippet_path.write_text(new_snippet, encoding="utf-8")
 
     info = detect_sandboxie(global_cfg)
-    box_name, entries = build_sandboxie_entries(account, global_cfg, workspace_dir=workspace_dir)
+    box_name, entries = build_sandboxie_entries(
+        account,
+        global_cfg,
+        workspace_dir=workspace_dir,
+        other_account_ids=other_account_ids,
+    )
 
     if not info["installed"] or not apply_live or not info["sbie_ini_exe"]:
         return {

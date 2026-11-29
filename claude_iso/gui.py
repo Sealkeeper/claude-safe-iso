@@ -38,7 +38,15 @@ from .clash_import import (
     mask_server_hint,
     remove_relay_fallback,
 )
-from .config import ACCENT_COLOR_PALETTE, AccountConfig, AppConfig, ConfigError, init_config_files, load_config
+from .config import (
+    ACCENT_COLOR_PALETTE,
+    AccountConfig,
+    AppConfig,
+    ConfigError,
+    account_env_prefix,
+    init_config_files,
+    load_config,
+)
 from .config_editor import (
     delete_account_profile,
     parse_proxy_string,
@@ -243,6 +251,8 @@ class DesktopBridge(QObject):
         self._audited_at: str = "-"
         self._detected_cache: dict[str, dict[str, Any]] | None = None
         self._secrets_cache: tuple[float, dict[str, str]] | None = None
+        self._archives_cache: tuple[int, dict[str, list[dict[str, Any]]]] | None = None
+        self._last_state_json: str = ""
 
         self._ensure_initial_config()
         self.app_cfg = load_config(
@@ -309,6 +319,20 @@ class DesktopBridge(QObject):
         parsed = parse_env_file(sec_path)
         self._secrets_cache = (mtime, parsed)
         return parsed
+
+    def _list_archives_cached(self, account_id: str) -> list[dict[str, Any]]:
+        """按 runtime/archives 目录 mtime 缓存归档列表，避免每 3s 巡检重复扫盘 *.zip。"""
+        arc_dir = self.app_cfg.global_cfg.runtime_dir / "archives"
+        try:
+            mtime_ns = arc_dir.stat().st_mtime_ns if arc_dir.is_dir() else -1
+        except OSError:
+            mtime_ns = -1
+        if self._archives_cache is None or self._archives_cache[0] != mtime_ns:
+            self._archives_cache = (mtime_ns, {})
+        bucket = self._archives_cache[1]
+        if account_id not in bucket:
+            bucket[account_id] = list_profile_archives(account_id, self.app_cfg.global_cfg)
+        return bucket[account_id]
 
     def _refresh_detected_async(self) -> None:
         """在后台线程探测本机二进制与系统代理，完成后静默刷新界面。"""
@@ -407,7 +431,7 @@ class DesktopBridge(QObject):
             chk = st.get("last_check")
             geo_tz = ((chk or {}).get("purity") or {}).get("geo_timezone") if isinstance(chk, dict) else None
             secrets_ready, missing_labels, first_missing_input = self._summarize_missing_secrets(acc)
-            prefix = f"{acc.account_id.upper()}_"
+            prefix = f"{account_env_prefix(acc.account_id)}_"
             acc_secrets = {
                 "relay_server": env_map.get(f"{prefix}RELAY_SERVER", ""),
                 "relay_username": env_map.get(f"{prefix}RELAY_USERNAME", ""),
@@ -480,7 +504,7 @@ class DesktopBridge(QObject):
                         or acc.expected_country
                     ),
                     "kill_events": st.get("kill_events") or [],
-                    "archives": list_profile_archives(acc.account_id, g),
+                    "archives": self._list_archives_cached(acc.account_id),
                     "tz_status": check_timezone_status(
                         acc.timezone,
                         geo_timezone=geo_tz,
@@ -581,15 +605,19 @@ class DesktopBridge(QObject):
                 except Exception:
                     pass
         else:
-            self._push_state()
+            self._push_state(force=True)
             if self._auto_monitor:
                 QTimer.singleShot(120, lambda: self.triggerAudit(False, True))
 
-    def _push_state(self) -> None:
+    def _push_state(self, force: bool = False) -> None:
         # 窗口隐藏在托盘时跳过向不可见 WebView 推送大段 JSON 重绘 DOM，省内存与 CPU
         if self._window is not None and not self._window.isVisible():
             return
-        self.stateUpdated.emit(json.dumps(self.build_state_dict(), ensure_ascii=False))
+        payload = json.dumps(self.build_state_dict(), ensure_ascii=False)
+        if not force and payload == self._last_state_json:
+            return
+        self._last_state_json = payload
+        self.stateUpdated.emit(payload)
 
     def _find_free_port(self, start_port: int, exclude: set[int]) -> int:
         from .utils import is_tcp_port_open
@@ -645,9 +673,10 @@ class DesktopBridge(QObject):
         )
         self.state_store = StateStore(self.app_cfg.global_cfg.runtime_dir)
         self._secrets_cache = None
+        self._archives_cache = None
         self.watchdog_timer.setInterval(max(10, self.app_cfg.global_cfg.ip_watchdog_interval_sec) * 1000)
         self.configChanged.emit()
-        self._push_state()
+        self._push_state(force=True)
         if self._auto_monitor:
             self._refresh_detected_async()
         else:
@@ -1166,6 +1195,7 @@ class DesktopBridge(QObject):
                     browser_kind=browser_kind_obs,
                     url_override=target_url,
                     app_mode=False,
+                    other_account_ids=list(self.app_cfg.accounts.keys()),
                 )
                 rec = execute_launch(eff_acc, sp, self.state_store)
                 return {
@@ -1221,7 +1251,11 @@ class DesktopBridge(QObject):
                 mihomo_yaml = yaml.safe_dump(m_cfg, sort_keys=False, allow_unicode=True)
 
                 # 2) Sandboxie 规则
-                sb_ini = render_sandboxie_section(acc, self.app_cfg.global_cfg)
+                sb_ini = render_sandboxie_section(
+                    acc,
+                    self.app_cfg.global_cfg,
+                    other_account_ids=list(self.app_cfg.accounts.keys()),
+                )
 
                 # 3) 脱敏汇总 JSON
                 st_cur = self.state_store.load(acc.account_id)
@@ -1430,29 +1464,54 @@ class DesktopBridge(QObject):
                     raise LauncherError(f"出口校验未通过，拒绝启动：{friendly}")
 
                 launched: list[tuple[Any, dict[str, Any]]] = []
+                all_acc_ids = list(self.app_cfg.accounts.keys())
                 if target == "webapp":
                     sp = build_browser_spec(
                         eff_acc,
                         self.app_cfg.global_cfg,
                         browser_kind=browser_kind_req,
                         app_mode=True,
+                        other_account_ids=all_acc_ids,
                     )
                     launched.append((sp, execute_launch(eff_acc, sp, self.state_store)))
                 elif target in ("chrome", "edge"):
-                    sp = build_browser_spec(eff_acc, self.app_cfg.global_cfg, browser_kind=target, app_mode=False)
+                    sp = build_browser_spec(
+                        eff_acc,
+                        self.app_cfg.global_cfg,
+                        browser_kind=target,
+                        app_mode=False,
+                        other_account_ids=all_acc_ids,
+                    )
                     launched.append((sp, execute_launch(eff_acc, sp, self.state_store)))
                 elif target == "desktop":
-                    sp = build_claude_desktop_spec(eff_acc, self.app_cfg.global_cfg)
+                    sp = build_claude_desktop_spec(
+                        eff_acc,
+                        self.app_cfg.global_cfg,
+                        other_account_ids=all_acc_ids,
+                    )
                     launched.append((sp, execute_launch(eff_acc, sp, self.state_store)))
                 elif target == "all":
-                    sp1 = build_browser_spec(eff_acc, self.app_cfg.global_cfg, app_mode=True)
+                    sp1 = build_browser_spec(
+                        eff_acc,
+                        self.app_cfg.global_cfg,
+                        app_mode=True,
+                        other_account_ids=all_acc_ids,
+                    )
                     launched.append((sp1, execute_launch(eff_acc, sp1, self.state_store)))
-                    sp2 = build_claude_desktop_spec(eff_acc, self.app_cfg.global_cfg)
+                    sp2 = build_claude_desktop_spec(
+                        eff_acc,
+                        self.app_cfg.global_cfg,
+                        other_account_ids=all_acc_ids,
+                    )
                     launched.append((sp2, execute_launch(eff_acc, sp2, self.state_store)))
                 elif target == "code":
                     chosen = str(backend or acc.claude_code.get("backend", "native"))
                     if chosen == "native":
-                        sp = build_claude_code_native_spec(acc, self.app_cfg.global_cfg)
+                        sp = build_claude_code_native_spec(
+                            acc,
+                            self.app_cfg.global_cfg,
+                            other_account_ids=all_acc_ids,
+                        )
                     elif chosen == "docker":
                         sp = build_claude_code_docker_spec(acc, self.app_cfg.global_cfg)
                     else:
@@ -1567,12 +1626,13 @@ class DesktopBridge(QObject):
                 "wsl_distro": f"claude-{acc_id}",
                 "wsl_network_mode": "auto",
             }
+            acc_env = account_env_prefix(acc_id)
             secrets_values = {
                 "relay_server": "127.0.0.1",
                 "relay_password": "",
                 "exit_server": "198.51.100.100",
-                "exit_user": f"CHANGE_ME_{acc_id.upper()}_EXIT_USER",
-                "exit_pass": f"CHANGE_ME_{acc_id.upper()}_EXIT_PASS",
+                "exit_user": f"CHANGE_ME_{acc_env}_EXIT_USER",
+                "exit_pass": f"CHANGE_ME_{acc_env}_EXIT_PASS",
             }
             save_account_profile(
                 self.app_cfg.config_path,
@@ -1765,7 +1825,12 @@ class DesktopBridge(QObject):
         acc = self.app_cfg.get_account(account_id)
         ws_raw = str(acc.claude_code.get("workspace_dir") or "").strip()
         ws = Path(ws_raw) if ws_raw and "[TARGET_PATH]" not in ws_raw else None
-        return render_sandboxie_section(acc, self.app_cfg.global_cfg, workspace_dir=ws)
+        return render_sandboxie_section(
+            acc,
+            self.app_cfg.global_cfg,
+            workspace_dir=ws,
+            other_account_ids=list(self.app_cfg.accounts.keys()),
+        )
 
     @Slot(str, result=str)
     def applySandboxieBox(self, account_id: str) -> str:  # noqa: N802
@@ -1773,7 +1838,13 @@ class DesktopBridge(QObject):
             acc = self.app_cfg.get_account(account_id)
             ws_raw = str(acc.claude_code.get("workspace_dir") or "").strip()
             ws = Path(ws_raw) if ws_raw and "[TARGET_PATH]" not in ws_raw else None
-            res = ensure_sandboxie_box(acc, self.app_cfg.global_cfg, workspace_dir=ws, apply_live=True)
+            res = ensure_sandboxie_box(
+                acc,
+                self.app_cfg.global_cfg,
+                workspace_dir=ws,
+                apply_live=True,
+                other_account_ids=list(self.app_cfg.accounts.keys()),
+            )
             self._emit_log("PASS" if res["applied"] else "WARN", f"[{account_id}] {res['detail']}")
             return json.dumps({"ok": bool(res["applied"] or res["snippet_path"]), **res}, ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001
@@ -1784,8 +1855,9 @@ class DesktopBridge(QObject):
         try:
             acc = self.app_cfg.get_account(account_id)
             res = archive_and_reset_account_profile(acc, self.app_cfg.global_cfg, self.state_store)
+            self._archives_cache = None
             self._adjust_monitor_interval()
-            self._push_state()
+            self._push_state(force=True)
             self._emit_log(
                 "WARN",
                 f"[{account_id}] 已完成一键洗白换机：归档 {res['files_archived']} 个文件，重建干净环境",
@@ -1800,8 +1872,9 @@ class DesktopBridge(QObject):
         try:
             acc = self.app_cfg.get_account(account_id)
             res = restore_profile_archive(acc, self.app_cfg.global_cfg, self.state_store, archive_name)
+            self._archives_cache = None
             self._adjust_monitor_interval()
-            self._push_state()
+            self._push_state(force=True)
             self._emit_log("PASS", f"[{account_id}] 已从归档 {archive_name} 恢复 {res['restored_files']} 个文件")
             return json.dumps({"ok": True, **res}, ensure_ascii=False)
         except Exception as exc:  # noqa: BLE001

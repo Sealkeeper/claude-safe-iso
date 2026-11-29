@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .cdp_guard import start_cdp_timezone_guard, stop_cdp_timezone_guard
 from .config import AccountConfig, GlobalConfig
@@ -192,6 +192,7 @@ def _apply_sandbox_wrapper(
     cmd: list[str],
     workspace_dir: Path | None = None,
     dry_run: bool = False,
+    other_account_ids: Iterable[str] | None = None,
 ) -> tuple[list[str], bool, str | None, list[str]]:
     """按 sandbox_mode (auto/sandboxie/process) 自动应用 Sandboxie-Plus WFP 硬隔离包装。"""
     mode = (account.sandbox_mode or "auto").strip().lower()
@@ -213,6 +214,7 @@ def _apply_sandbox_wrapper(
                 global_cfg,
                 workspace_dir=workspace_dir,
                 apply_live=True,
+                other_account_ids=other_account_ids,
             )
             if not apply_res.get("applied"):
                 raise LauncherError(
@@ -261,6 +263,7 @@ def build_browser_spec(
     extra_args: list[str] | None = None,
     dry_run: bool = False,
     app_mode: bool = False,
+    other_account_ids: Iterable[str] | None = None,
 ) -> LaunchSpec:
     """构建隔离的 Windows 原生 Chrome / Edge 启动命令（支持无边框独立 Web App 与 CDP 原生时区）。"""
     kind = (browser_kind or str(account.browser.get("default", "chrome"))).strip().lower()
@@ -328,7 +331,12 @@ def build_browser_spec(
         cmd.append(start_url)
 
     final_cmd, sb_active, sb_name, sb_notes = _apply_sandbox_wrapper(
-        account, global_cfg, cmd, workspace_dir=None, dry_run=dry_run
+        account,
+        global_cfg,
+        cmd,
+        workspace_dir=None,
+        dry_run=dry_run,
+        other_account_ids=other_account_ids,
     )
     # WFP 沙盒已激活且走 socks5 远端解析时，省略 --host-resolver-rules，消除 Chrome 顶部“Stability and security will suffer”吓人黄/灰条
     if sb_active and global_cfg.browser_proxy_scheme == "socks5":
@@ -353,6 +361,7 @@ def build_claude_desktop_spec(
     global_cfg: GlobalConfig,
     extra_args: list[str] | None = None,
     dry_run: bool = False,
+    other_account_ids: Iterable[str] | None = None,
 ) -> LaunchSpec:
     """构建隔离的 Windows 原生 Claude Desktop 启动命令（独立数据目录 + 独立代理端口）。"""
     if dry_run:
@@ -400,7 +409,12 @@ def build_claude_desktop_spec(
         env["APPDATA"] = str(appdata_dir)
 
     final_cmd, sb_active, sb_name, sb_notes = _apply_sandbox_wrapper(
-        account, global_cfg, cmd, workspace_dir=None, dry_run=dry_run
+        account,
+        global_cfg,
+        cmd,
+        workspace_dir=None,
+        dry_run=dry_run,
+        other_account_ids=other_account_ids,
     )
 
     return LaunchSpec(
@@ -436,6 +450,7 @@ def build_claude_code_native_spec(
     workdir_override: str | None = None,
     extra_args: list[str] | None = None,
     dry_run: bool = False,
+    other_account_ids: Iterable[str] | None = None,
 ) -> LaunchSpec:
     """构建 Windows 本机轻量隔离的 Claude Code CLI 启动命令（独立 CLAUDE_CONFIG_DIR + 强制代理端口）。"""
     claude_bin = shutil.which("claude.cmd") or shutil.which("claude.exe") or shutil.which("claude")
@@ -463,7 +478,12 @@ def build_claude_code_native_spec(
         cmd.extend(extra_args)
 
     final_cmd, sb_active, sb_name, sb_notes = _apply_sandbox_wrapper(
-        account, global_cfg, cmd, workspace_dir=workspace_dir, dry_run=dry_run
+        account,
+        global_cfg,
+        cmd,
+        workspace_dir=workspace_dir,
+        dry_run=dry_run,
+        other_account_ids=other_account_ids,
     )
 
     return LaunchSpec(

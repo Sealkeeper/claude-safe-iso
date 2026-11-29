@@ -263,8 +263,215 @@ def is_public_ip(ip_str: str | None) -> bool:
     return True
 
 
+_WIN32_TCP_STATE_MAP: dict[int, str] = {
+    1: "CLOSED",
+    2: "LISTENING",
+    3: "SYN_SENT",
+    4: "SYN_RCVD",
+    5: "ESTABLISHED",
+    6: "FIN_WAIT_1",
+    7: "FIN_WAIT_2",
+    8: "CLOSE_WAIT",
+    9: "CLOSING",
+    10: "LAST_ACK",
+    11: "TIME_WAIT",
+    12: "DELETE_TCB",
+}
+
+
+def _collect_connections_win32() -> list[NetConnection] | None:
+    """Windows 原生 iphlpapi.dll 采集 TCP/UDP (IPv4+IPv6) 套接字，零子进程 fork (~1-3ms)。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        import struct
+
+        AF_INET = 2  # noqa: N806
+        AF_INET6 = 23  # noqa: N806
+        TCP_TABLE_OWNER_PID_ALL = 5  # noqa: N806
+        UDP_TABLE_OWNER_PID = 1  # noqa: N806
+        NO_ERROR = 0  # noqa: N806
+        ERROR_INSUFFICIENT_BUFFER = 122  # noqa: N806
+
+        class _MIB_TCPROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wt.DWORD),
+                ("dwLocalAddr", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwRemoteAddr", wt.DWORD),
+                ("dwRemotePort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        class _MIB_TCP6ROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                ("dwRemoteScopeId", wt.DWORD),
+                ("dwRemotePort", wt.DWORD),
+                ("dwState", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        class _MIB_UDPROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("dwLocalAddr", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        class _MIB_UDP6ROW_OWNER_PID(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        iphlpapi = ctypes.windll.iphlpapi
+        get_tcp = iphlpapi.GetExtendedTcpTable
+        get_tcp.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD), wt.BOOL, wt.ULONG, wt.DWORD, wt.ULONG]
+        get_tcp.restype = wt.DWORD
+
+        get_udp = iphlpapi.GetExtendedUdpTable
+        get_udp.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD), wt.BOOL, wt.ULONG, wt.DWORD, wt.ULONG]
+        get_udp.restype = wt.DWORD
+
+        def _query_table(api_fn: Any, af: int, table_class: int) -> bytes | None:
+            size = wt.DWORD(0)
+            rc = api_fn(None, ctypes.byref(size), False, af, table_class, 0)
+            if rc not in (NO_ERROR, ERROR_INSUFFICIENT_BUFFER) or size.value < 4:
+                return b"" if rc == NO_ERROR else None
+            for _ in range(4):
+                buf = ctypes.create_string_buffer(size.value)
+                rc = api_fn(buf, ctypes.byref(size), False, af, table_class, 0)
+                if rc == NO_ERROR:
+                    return buf.raw
+                if rc != ERROR_INSUFFICIENT_BUFFER:
+                    return None
+            return None
+
+        results: list[NetConnection] = []
+        ntohs = socket.ntohs
+        inet_ntop = socket.inet_ntop
+
+        # 1) TCP IPv4
+        raw = _query_table(get_tcp, AF_INET, TCP_TABLE_OWNER_PID_ALL)
+        if raw is None:
+            return None
+        if len(raw) >= 4:
+            count = struct.unpack_from("<I", raw, 0)[0]
+            row_sz = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+            max_rows = min(count, (len(raw) - 4) // row_sz)
+            for idx in range(max_rows):
+                row = _MIB_TCPROW_OWNER_PID.from_buffer_copy(raw, 4 + idx * row_sz)
+                state = _WIN32_TCP_STATE_MAP.get(int(row.dwState), "")
+                local_ip = socket.inet_ntoa(struct.pack("<I", row.dwLocalAddr))
+                local_port = ntohs(int(row.dwLocalPort) & 0xFFFF)
+                if state == "LISTENING":
+                    remote_ip = "0.0.0.0"
+                    remote_port = 0
+                else:
+                    remote_ip = socket.inet_ntoa(struct.pack("<I", row.dwRemoteAddr))
+                    remote_port = ntohs(int(row.dwRemotePort) & 0xFFFF)
+                results.append(
+                    NetConnection(
+                        proto="TCP",
+                        local_ip=local_ip,
+                        local_port=local_port,
+                        remote_ip=remote_ip,
+                        remote_port=remote_port,
+                        state=state,
+                        pid=int(row.dwOwningPid),
+                    )
+                )
+
+        # 2) TCP IPv6
+        raw = _query_table(get_tcp, AF_INET6, TCP_TABLE_OWNER_PID_ALL)
+        if raw is not None and len(raw) >= 4:
+            count = struct.unpack_from("<I", raw, 0)[0]
+            row_sz = ctypes.sizeof(_MIB_TCP6ROW_OWNER_PID)
+            max_rows = min(count, (len(raw) - 4) // row_sz)
+            for idx in range(max_rows):
+                row = _MIB_TCP6ROW_OWNER_PID.from_buffer_copy(raw, 4 + idx * row_sz)
+                state = _WIN32_TCP_STATE_MAP.get(int(row.dwState), "")
+                local_ip = inet_ntop(socket.AF_INET6, bytes(row.ucLocalAddr))
+                local_port = ntohs(int(row.dwLocalPort) & 0xFFFF)
+                if state == "LISTENING":
+                    remote_ip = "::"
+                    remote_port = 0
+                else:
+                    remote_ip = inet_ntop(socket.AF_INET6, bytes(row.ucRemoteAddr))
+                    remote_port = ntohs(int(row.dwRemotePort) & 0xFFFF)
+                results.append(
+                    NetConnection(
+                        proto="TCP",
+                        local_ip=local_ip,
+                        local_port=local_port,
+                        remote_ip=remote_ip,
+                        remote_port=remote_port,
+                        state=state,
+                        pid=int(row.dwOwningPid),
+                    )
+                )
+
+        # 3) UDP IPv4
+        raw = _query_table(get_udp, AF_INET, UDP_TABLE_OWNER_PID)
+        if raw is None:
+            return None
+        if len(raw) >= 4:
+            count = struct.unpack_from("<I", raw, 0)[0]
+            row_sz = ctypes.sizeof(_MIB_UDPROW_OWNER_PID)
+            max_rows = min(count, (len(raw) - 4) // row_sz)
+            for idx in range(max_rows):
+                row = _MIB_UDPROW_OWNER_PID.from_buffer_copy(raw, 4 + idx * row_sz)
+                results.append(
+                    NetConnection(
+                        proto="UDP",
+                        local_ip=socket.inet_ntoa(struct.pack("<I", row.dwLocalAddr)),
+                        local_port=ntohs(int(row.dwLocalPort) & 0xFFFF),
+                        remote_ip=None,
+                        remote_port=None,
+                        state="",
+                        pid=int(row.dwOwningPid),
+                    )
+                )
+
+        # 4) UDP IPv6
+        raw = _query_table(get_udp, AF_INET6, UDP_TABLE_OWNER_PID)
+        if raw is not None and len(raw) >= 4:
+            count = struct.unpack_from("<I", raw, 0)[0]
+            row_sz = ctypes.sizeof(_MIB_UDP6ROW_OWNER_PID)
+            max_rows = min(count, (len(raw) - 4) // row_sz)
+            for idx in range(max_rows):
+                row = _MIB_UDP6ROW_OWNER_PID.from_buffer_copy(raw, 4 + idx * row_sz)
+                results.append(
+                    NetConnection(
+                        proto="UDP",
+                        local_ip=inet_ntop(socket.AF_INET6, bytes(row.ucLocalAddr)),
+                        local_port=ntohs(int(row.dwLocalPort) & 0xFFFF),
+                        remote_ip=None,
+                        remote_port=None,
+                        state="",
+                        pid=int(row.dwOwningPid),
+                    )
+                )
+
+        return results
+    except Exception:
+        return None
+
+
 def collect_netstat_connections() -> list[NetConnection]:
-    """调用系统 `netstat -ano` 采集当前 TCP/UDP 套接字。"""
+    """采集当前系统 TCP/UDP 套接字（Windows 优先原生 iphlpapi.dll 零 fork，失败时自动降级 netstat -ano）。"""
+    fast = _collect_connections_win32()
+    if fast is not None:
+        return fast
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     res = subprocess.run(
         ["netstat", "-ano"],
@@ -586,11 +793,21 @@ def audit_account_connections(
     if sandbox_box_pids is not None:
         audit.sandbox_box_pids = sorted(sandbox_box_pids)
         if sb_active and app_pids:
+            # 仅对要求运行在沙盒内的应用做越狱/逃逸检测；显式 sandbox_active=False 的应用（如原生/Docker/WSL Claude Code）
+            # 及其子进程树不纳入 SANDBOX_ESCAPE（它们仍接受下方的 TCP/UDP 直连防漏审计）
+            non_sandbox_roots: set[int] = set()
+            for item in apps_in_state:
+                if isinstance(item, dict) and not bool(item.get("sandbox_active")) and item.get("pid"):
+                    non_sandbox_roots.add(int(item["pid"]))
+            non_sandbox_pids = _expand_descendants(non_sandbox_roots, procs) if non_sandbox_roots else set()
+            # 宿主机终端/启动器外壳进程不在沙盒内（如 Start.exe 或 GUI 拉起沙盒 CLI 的 cmd.exe / conhost.exe）
+            host_wrapper_names = {"start.exe", "cmd.exe", "conhost.exe", "openconsole.exe"}
+
             escaped: list[int] = []
-            for pid in sorted(app_pids):
+            for pid in sorted(app_pids - non_sandbox_pids):
                 proc_obj = procs.get(pid)
                 pname = proc_obj.name.lower() if proc_obj else ""
-                if pname == "start.exe":
+                if pname in host_wrapper_names:
                     continue
                 if pid not in sandbox_box_pids:
                     escaped.append(pid)
@@ -849,9 +1066,11 @@ def collect_all_audits(
     state_store: StateStore,
     verify_running_ip: bool = False,
     enforce_kill: bool = False,
+    verify_include_purity: bool = False,
+    verify_include_services: bool = False,
 ) -> list[AccountAudit]:
-    """一次采集全系统 netstat、进程树、Docker 与运行中 Mihomo Controller 链路状态。"""
-    # 先快速检查是否有任意账号处于运行中或已登记应用，全部待命时跳过昂贵的 netstat/docker 扫描
+    """一次采集全系统连接快照、进程树、Docker 与运行中 Mihomo Controller 链路状态。"""
+    # 先快速检查是否有任意账号处于运行中或已登记应用，全部待命时跳过昂贵的套接字/docker 扫描
     pre_states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     any_active = False
     need_docker_check = False
@@ -874,12 +1093,13 @@ def collect_all_audits(
     for acc_id, account in app_cfg.accounts.items():
         mihomo_st, state = pre_states[acc_id]
         if verify_running_ip and mihomo_st["running"]:
+            # 默认仅执行轻量 IP 漂移探测，保留同 IP 已有纯净度结果，避免周期巡检耗尽免费第三方 API 配额
             verify_account_egress(
                 account,
                 app_cfg.global_cfg,
                 state_store=state_store,
-                include_purity=True,
-                include_services=True,
+                include_purity=verify_include_purity,
+                include_services=verify_include_services,
             )
             state = state_store.load(acc_id)
 

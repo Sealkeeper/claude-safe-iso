@@ -2028,6 +2028,259 @@ class V11UxUpgradeTests(unittest.TestCase):
                 ok_wfp = verify_sandboxie_wfp_rules("ClaudeIso_acc1", fake_ini, 17891, expected_cdp_port=37891)
             self.assertTrue(ok_wfp["ok"])
 
+    def test_v145_hyphenated_account_id_env_prefix_and_collision(self) -> None:
+        from claude_iso.config import ConfigError, account_env_prefix
+        from claude_iso.config_editor import (
+            delete_account_profile,
+            read_account_secret_values,
+            save_account_profile,
+        )
+
+        self.assertEqual(account_env_prefix("us-east"), "US_EAST")
+        self.assertEqual(account_env_prefix("2nd-pro"), "ACC_2ND_PRO")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+
+            # 1) 含连字符账号名保存、加载、读取与删除均可正确解析 secrets.env
+            save_account_profile(
+                cfg_path,
+                sec_path,
+                "us-east",
+                {
+                    "display_name": "美东节点",
+                    "enabled": True,
+                    "mihomo_port": 17899,
+                    "controller_port": 27899,
+                    "expected_exit_ip": "198.51.100.88",
+                    "expected_country": "US",
+                    "strict_ip_lock": True,
+                    "use_relay": False,
+                    "relay_type": "http",
+                    "relay_port": 7897,
+                    "exit_type": "socks5",
+                    "exit_port": 1080,
+                },
+                {
+                    "relay_server": "127.0.0.1",
+                    "exit_server": "198.51.100.88",
+                    "exit_user": "user_hyphen",
+                    "exit_pass": "pass_hyphen",
+                },
+            )
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc = app_cfg.get_account("us-east")
+            acc.ensure_secrets_ready()
+            self.assertEqual(acc.exit_proxy["server"], "198.51.100.88")
+            self.assertEqual(acc.exit_proxy["username"], "user_hyphen")
+            self.assertEqual(acc.exit_proxy["password"], "pass_hyphen")
+            sec_read = read_account_secret_values("us-east", sec_path)
+            self.assertEqual(sec_read["exit_pass"], "pass_hyphen")
+
+            # 2) us-east 与 us_east 映射到相同环境变量前缀，必须被拒绝防密钥覆盖
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            dup = dict(raw["accounts"]["us-east"])
+            dup["mihomo_port"] = 17900
+            dup["controller_port"] = 27900
+            dup["cdp_port"] = 37900
+            dup["sandbox_name"] = "ClaudeIso_us_east"
+            raw["accounts"]["us_east"] = dup
+            bad_cfg = tmp / "bad_prefix.yaml"
+            bad_cfg.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(config_path=bad_cfg, secrets_path=sec_path)
+
+            # 3) 删除 us-east 并清理密钥时应精确清除 US_EAST_* 键
+            delete_account_profile(cfg_path, sec_path, "us-east", remove_secrets=True)
+            sec_after = sec_path.read_text(encoding="utf-8")
+            self.assertNotIn("US_EAST_EXIT_PASS=", sec_after)
+            self.assertIn("ACC1_EXIT_PASS=", sec_after)
+
+    def test_v145_native_claude_code_not_killed_as_sandbox_escape(self) -> None:
+        from claude_iso.monitor import ProcInfo, audit_account_connections
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            state = {
+                "mihomo": {"pid": 1000, "port": 17891},
+                "apps": [
+                    {"kind": "chrome_webapp", "pid": 2001, "sandbox_active": True, "sandbox_pids": [2001]},
+                    {"kind": "claude_code_native", "pid": 3001, "sandbox_active": False},
+                ],
+            }
+            procs = {
+                1000: ProcInfo(pid=1000, ppid=1, name="mihomo.exe", cmdline="mihomo.exe"),
+                2001: ProcInfo(pid=2001, ppid=1, name="chrome.exe", cmdline="chrome.exe"),
+                3001: ProcInfo(pid=3001, ppid=1, name="cmd.exe", cmdline="cmd.exe /k claude"),
+                3002: ProcInfo(pid=3002, ppid=3001, name="node.exe", cmdline="node.exe claude"),
+            }
+            # 沙盒内只有 2001 (chrome.exe)，原生 Claude Code (3001/3002) 不在沙盒内不应误判逃逸
+            audit = audit_account_connections(
+                acc1,
+                app_cfg.global_cfg,
+                state,
+                {"running": True, "pid": 1000, "port": 17891},
+                [],
+                procs,
+                sandbox_box_pids={2001},
+            )
+            self.assertEqual(audit.sandbox_escape_pids, [])
+            self.assertTrue(audit.sandbox_verified)
+
+            # 若真正要求入沙盒的 chrome.exe (2002) 逃出沙盒，仍必须触发 SANDBOX_ESCAPE
+            procs[2002] = ProcInfo(
+                pid=2002,
+                ppid=2001,
+                name="chrome.exe",
+                cmdline=f"chrome.exe --user-data-dir={app_cfg.global_cfg.runtime_dir / 'profiles' / 'acc1' / 'chrome'}",
+            )
+            audit2 = audit_account_connections(
+                acc1,
+                app_cfg.global_cfg,
+                state,
+                {"running": True, "pid": 1000, "port": 17891},
+                [],
+                procs,
+                sandbox_box_pids={2001},
+            )
+            self.assertEqual(audit2.sandbox_escape_pids, [2002])
+            self.assertTrue(audit2.has_critical_leak)
+
+    def test_v145_sandboxie_closed_file_path_read_isolation(self) -> None:
+        from claude_iso.sandboxie import build_sandboxie_entries
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            rt = app_cfg.global_cfg.runtime_dir
+            (rt / "profiles" / "acc1").mkdir(parents=True, exist_ok=True)
+            (rt / "profiles" / "acc3").mkdir(parents=True, exist_ok=True)
+
+            _, entries = build_sandboxie_entries(
+                acc1,
+                app_cfg.global_cfg,
+                other_account_ids=list(app_cfg.accounts.keys()),
+            )
+            closed_vals = [val for key, val, _ in entries if key == "ClosedFilePath"]
+            self.assertIn(r"%USERPROFILE%\.ssh", closed_vals)
+            self.assertIn(str((rt / "state").resolve()), closed_vals)
+            self.assertIn(str((rt / "profiles" / "acc2").resolve()), closed_vals)
+            self.assertIn(str((rt / "profiles" / "acc3").resolve()), closed_vals)
+            # 绝不可封禁父目录 runtime/profiles 或当前账号自身目录
+            self.assertNotIn(str((rt / "profiles").resolve()), closed_vals)
+            self.assertNotIn(str((rt / "profiles" / "acc1").resolve()), closed_vals)
+
+    def test_v145_verifier_403_block_and_unsupported_region_gate(self) -> None:
+        import urllib.error
+        from unittest.mock import patch
+
+        from claude_iso.verifier import probe_claude_endpoints, verify_account_egress
+
+        # 1) claude.ai 返回 HTTP 403 必须判为 ok=False + blocked=True；api.anthropic.com 401 保持 ok=True
+        class _FakeOpener:
+            def open(self, req, timeout=8.0):
+                url = req.full_url
+                if "claude.ai" in url:
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+        with patch("claude_iso.verifier._build_strict_proxy_opener", return_value=_FakeOpener()):
+            rep = probe_claude_endpoints("http://127.0.0.1:17891")
+        self.assertFalse(rep["claude.ai"]["ok"])
+        self.assertTrue(rep["claude.ai"].get("blocked"))
+        self.assertEqual(rep["claude.ai"]["code"], 403)
+        self.assertTrue(rep["api.anthropic.com"]["ok"])
+
+        # 2) 出口国家命中 Claude 不支持地区（如 CN / HK）时，即使 IP 匹配也必须拦截启动
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc1"].pop("expected_country", None)
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            fake_trace = ({"ip": "203.0.113.11", "loc": "HK", "colo": "HKG", "warp": "off"}, "https://1.1.1.1/cdn-cgi/trace", 42)
+            with patch("claude_iso.verifier.is_tcp_port_open", return_value=True), patch(
+                "claude_iso.verifier.fetch_cloudflare_trace", return_value=fake_trace
+            ):
+                blocked = verify_account_egress(acc1, app_cfg.global_cfg, force_skip_lock=False)
+                skipped = verify_account_egress(acc1, app_cfg.global_cfg, force_skip_lock=True)
+            self.assertFalse(blocked.ok)
+            self.assertIn("不支持地区", blocked.reason)
+            self.assertTrue(skipped.ok)
+
+    def test_v145_win32_iphlpapi_cli_watchdog_quota_and_gui_state_dedupe(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from claude_iso.monitor import _collect_connections_win32, collect_all_audits
+
+        # 1) Windows 原生 iphlpapi.dll 零 fork 连接采集可正常返回当前系统套接字
+        if os.name == "nt":
+            conns = _collect_connections_win32()
+            self.assertIsNotNone(conns)
+            self.assertGreater(len(conns), 0)
+            self.assertTrue(any(c.proto == "TCP" for c in conns))
+
+        # 2) CLI 周期巡检 collect_all_audits(verify_running_ip=True) 默认不刷第三方纯净度/服务探测配额
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            captured_kwargs: list[dict[str, object]] = []
+
+            def _fake_verify(acc, g, **kwargs):
+                captured_kwargs.append(dict(kwargs))
+                return None
+
+            with patch("claude_iso.monitor.get_mihomo_status", return_value={"running": True, "pid": 1234, "port": 17891}), patch(
+                "claude_iso.monitor.collect_netstat_connections", return_value=[]
+            ), patch("claude_iso.monitor.snapshot_processes", return_value={}), patch(
+                "claude_iso.monitor.fetch_mihomo_controller_snapshot", return_value={}
+            ), patch("claude_iso.monitor.verify_account_egress", side_effect=_fake_verify):
+                collect_all_audits(app_cfg, store, verify_running_ip=True, enforce_kill=False)
+            self.assertTrue(captured_kwargs)
+            self.assertFalse(captured_kwargs[0].get("include_purity", True))
+            self.assertFalse(captured_kwargs[0].get("include_services", True))
+
+        # 3) GUI _push_state 相同状态去重 + 归档列表 mtime 缓存
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        from claude_iso.gui import DesktopBridge
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            bridge = DesktopBridge(
+                parent_window=None,
+                config_path=cfg_path,
+                secrets_path=sec_path,
+                auto_monitor=False,
+            )
+            emitted_states: list[str] = []
+            bridge.stateUpdated.connect(lambda s: emitted_states.append(s))
+            bridge._push_state()
+            bridge._push_state()
+            app.processEvents()
+            self.assertEqual(len(emitted_states), 1)
+            bridge._push_state(force=True)
+            app.processEvents()
+            self.assertEqual(len(emitted_states), 2)
+            bridge.shutdown()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

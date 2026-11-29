@@ -15,6 +15,7 @@ from .config import AccountConfig, GlobalConfig
 from .utils import (
     LauncherError,
     StateStore,
+    check_claude_region_support,
     get_windows_timezone_iana,
     is_tcp_port_open,
     is_windows_tz_matching,
@@ -633,9 +634,18 @@ def probe_claude_endpoints(
             report[name] = {"ok": True, "code": code, "ms": ms}
         except urllib.error.HTTPError as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            # Anthropic API 根路径返回 401/403/404 属于正常网络可达
-            reachable = exc.code in (200, 301, 302, 400, 401, 403, 404, 405)
-            report[name] = {"ok": reachable, "code": int(exc.code), "ms": ms}
+            code = int(exc.code)
+            if name == "claude.ai":
+                # claude.ai/cdn-cgi/trace 返回 403 明确代表 Cloudflare 拦截/地区封锁，绝不可视作正常可达
+                reachable = code in (200, 301, 302)
+                entry: dict[str, Any] = {"ok": reachable, "code": code, "ms": ms}
+                if code == 403:
+                    entry["blocked"] = True
+                report[name] = entry
+            else:
+                # Anthropic API 根路径返回 401/403/404/405 属于正常网络可达（未携带 API Key）
+                reachable = code in (200, 301, 302, 400, 401, 403, 404, 405)
+                report[name] = {"ok": reachable, "code": code, "ms": ms}
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             ms = int((time.monotonic() - t0) * 1000)
             report[name] = {"ok": False, "code": None, "ms": ms, "error": str(exc)}
@@ -824,6 +834,14 @@ def verify_account_egress(
         reasons.append(
             f"出口 IP ({actual_ip}) 被识别为机房 IP ({purity.org or 'Datacenter'})，已按防封策略拒绝启动"
         )
+
+    if not force_skip_lock and loc:
+        region_info = check_claude_region_support(loc)
+        if region_info.get("supported") is False:
+            ok = False
+            reasons.append(
+                f"出口地区 [{loc}] 属于 Anthropic / Claude 官方不支持地区（高危封号禁区），已拒绝启动"
+            )
 
     reason = "；".join(reasons) if reasons else "OK（出口 IP 与锁死配置一致）"
     result = VerifyResult(

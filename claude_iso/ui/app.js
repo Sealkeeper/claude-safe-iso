@@ -20,6 +20,9 @@
     guardStatsScope: "today",
     busyCount: 0,
     logs: [],
+    _sigSidebar: "",
+    _sigLaunchpad: "",
+    _sigMonitor: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -218,9 +221,34 @@
     }
   }
 
-  function renderSidebar() {
+  function renderSidebar(force = false) {
     const d = state.data;
     if (!d) return;
+    const accounts = d.accounts || [];
+    const sidebarSig = JSON.stringify([
+      d.version || "",
+      Boolean(d.detected?.mihomo?.ok),
+      Boolean(d.detected?.sandboxie?.ok),
+      state.currentAccountId || "",
+      accounts.map((acc) => {
+        const a = (d.audits || {})[acc.account_id];
+        return [
+          acc.account_id,
+          acc.display_name,
+          Boolean(acc.enabled),
+          acc.accent_color || "",
+          acc.expected_country || "",
+          acc.expected_exit_ip || "",
+          acc.exit_label || "",
+          acc.mihomo_port || 0,
+          Boolean(a?.has_critical_leak),
+          Boolean(a?.mihomo_running),
+        ];
+      }),
+    ]);
+    if (!force && sidebarSig === state._sigSidebar) return;
+    state._sigSidebar = sidebarSig;
+
     $("appVersion").textContent = `v${d.version || "0.3"}`;
 
     const mOk = d.detected?.mihomo?.ok;
@@ -231,7 +259,6 @@
         : "安全隔离 · 通道就绪"
       : "缺少代理内核";
 
-    const accounts = d.accounts || [];
     $("accountCount").textContent = String(accounts.length);
     const list = $("profileList");
     list.innerHTML = "";
@@ -303,10 +330,22 @@
     badge.classList.toggle("hidden", totalCrit === 0);
   }
 
-  function renderLaunchpad() {
+  function renderLaunchpad(force = false) {
     const acc = getCurrentAccount();
     if (!acc) return;
     const audit = getCurrentAudit();
+    const lpSig = JSON.stringify([
+      acc,
+      audit,
+      state.data?.detected?.sandboxie || null,
+      state.data?.detected?.desktop || null,
+      state.shieldMatrixExpanded,
+      state.guardStatsScope,
+      state.webappBrowser,
+      state.codeBackend,
+    ]);
+    if (!force && lpSig === state._sigLaunchpad) return;
+    state._sigLaunchpad = lpSig;
     const chk = audit?.last_check || acc.last_check || null;
 
     $("heroTitle").textContent = `${acc.account_id} · ${acc.display_name}`;
@@ -726,9 +765,14 @@
     }
   }
 
-  function renderMonitor() {
+  function renderMonitor(force = false) {
     const d = state.data;
     if (!d) return;
+    $("monitorLastTime").textContent = `最近巡检：${d.audited_at || "-"}`;
+    const monSig = JSON.stringify([d.global?.kill_switch_action || "", d.audits || {}]);
+    if (!force && monSig === state._sigMonitor) return;
+    state._sigMonitor = monSig;
+
     const audits = Object.values(d.audits || {});
     const allFindings = [];
     const liveChains = [];
@@ -1134,9 +1178,9 @@
   }
 
   function renderAll(forceFormRefresh = false) {
-    renderSidebar();
-    renderLaunchpad();
-    renderMonitor();
+    renderSidebar(forceFormRefresh);
+    renderLaunchpad(forceFormRefresh);
+    renderMonitor(forceFormRefresh);
     const accChanged = state.loadedAccountId !== state.currentAccountId;
     if (forceFormRefresh || accChanged || (!state.accountFormDirty && state.currentView !== "account")) {
       populateAccountForm();
