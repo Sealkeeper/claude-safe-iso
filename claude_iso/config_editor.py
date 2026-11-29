@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,8 @@ import yaml
 from .config import ACCOUNT_ID_RE, HEX_COLOR_RE, ConfigError, load_config, parse_env_file
 
 ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_CONFIG_WRITE_LOCK = threading.RLock()
+_COMMON_SOCKS5_PORTS = {1080, 1081, 10808, 12324}
 
 
 def parse_proxy_string(raw: str) -> dict[str, Any]:
@@ -84,10 +87,12 @@ def parse_proxy_string(raw: str) -> dict[str, Any]:
             "udp": True,
         }
     if len(parts) == 4 and parts[1].isdigit():
+        p_num = int(parts[1])
+        inferred_type = "socks5" if p_num in _COMMON_SOCKS5_PORTS else "http"
         return {
-            "type": "http",
+            "type": inferred_type,
             "server": parts[0].strip(),
-            "port": int(parts[1]),
+            "port": p_num,
             "username": parts[2].strip(),
             "password": parts[3].strip(),
             "tls": False,
@@ -157,7 +162,7 @@ def save_env_updates(secrets_path: Path, updates: dict[str, str]) -> None:
         for key, val in remaining.items():
             new_lines.append(f"{key}={_format_env_value(val)}")
 
-    tmp = secrets_path.with_suffix(".env.tmp")
+    tmp = secrets_path.with_name(f"{secrets_path.stem}.{os.getpid()}.{threading.get_ident()}.env.tmp")
     tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
     os.replace(tmp, secrets_path)
 
@@ -169,7 +174,7 @@ def _atomic_write_yaml(path: Path, data: dict[str, Any]) -> None:
         "# 真实密码与节点密钥统一存放在 config/secrets.env，本文件仅引用 ${VAR}。\n\n"
     )
     body = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    tmp = path.with_suffix(".yaml.tmp")
+    tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.yaml.tmp")
     tmp.write_text(header + body, encoding="utf-8")
     os.replace(tmp, path)
 
@@ -207,26 +212,28 @@ def _atomic_write_text_validated(
     raw_yaml: dict[str, Any],
     secret_updates: dict[str, str],
 ) -> None:
-    """预写临时副本做强校验（端口冲突/IP格式等），通过后再正式落盘。"""
-    tmp_cfg = config_path.with_suffix(".validate.yaml")
-    tmp_sec = secrets_path.with_suffix(".validate.env")
-    try:
-        if secrets_path.is_file():
-            tmp_sec.write_text(secrets_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
-        save_env_updates(tmp_sec, secret_updates)
-        _atomic_write_yaml(tmp_cfg, raw_yaml)
-        load_config(config_path=tmp_cfg, secrets_path=tmp_sec)
-    finally:
-        for p in (tmp_cfg, tmp_sec):
-            try:
-                if p.exists():
-                    p.unlink()
-            except OSError:
-                pass
+    """在互斥锁内预写唯一临时副本做强校验（端口冲突/IP格式等），通过后再正式落盘。"""
+    with _CONFIG_WRITE_LOCK:
+        tag = f"{os.getpid()}.{threading.get_ident()}"
+        tmp_cfg = config_path.with_name(f"{config_path.stem}.{tag}.validate.yaml")
+        tmp_sec = secrets_path.with_name(f"{secrets_path.stem}.{tag}.validate.env")
+        try:
+            if secrets_path.is_file():
+                tmp_sec.write_text(secrets_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+            save_env_updates(tmp_sec, secret_updates)
+            _atomic_write_yaml(tmp_cfg, raw_yaml)
+            load_config(config_path=tmp_cfg, secrets_path=tmp_sec)
+        finally:
+            for p in (tmp_cfg, tmp_sec):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
 
-    if secret_updates:
-        save_env_updates(secrets_path, secret_updates)
-    _atomic_write_yaml(config_path, raw_yaml)
+        if secret_updates:
+            save_env_updates(secrets_path, secret_updates)
+        _atomic_write_yaml(config_path, raw_yaml)
 
 
 def save_account_profile(

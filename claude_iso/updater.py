@@ -257,11 +257,44 @@ def _sync_pip_requirements(root: Path) -> bool:
 
 
 def _apply_archive_overlay(root: Path, zip_bytes: bytes) -> tuple[int, str]:
-    """将 GitHub ZIP 包安全覆盖到项目目录，严格保留 config/accounts.yaml、secrets.env、runtime/、bin/。"""
+    """先完整校验并暂存解压 GitHub ZIP 包，确认无损坏后再覆盖项目目录（严格保留本地 config/runtime/bin，失败自动回滚）。"""
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_dir = ensure_dir(root / "runtime" / "archives")
     backup_zip = backup_dir / f"update-backup-{ts}.zip"
 
+    # 1) 先把 ZIP 完整校验并解压到临时 staging 目录，ZIP 损坏时绝不触碰现有代码
+    staged_files: list[tuple[str, bytes]] = []
+    with tempfile.TemporaryDirectory() as td:
+        tmp_zip = Path(td) / "release.zip"
+        tmp_zip.write_bytes(zip_bytes)
+        try:
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    raise LauncherError(f"更新归档包已损坏（校验失败：{bad_member}），已取消升级。")
+                names = [n for n in zf.namelist() if n and not n.endswith("/")]
+                top_prefix = names[0].split("/", 1)[0] + "/" if names and "/" in names[0] else ""
+                for member in names:
+                    rel = member[len(top_prefix) :] if top_prefix and member.startswith(top_prefix) else member
+                    rel_norm = rel.replace("\\", "/").lstrip("/")
+                    if not rel_norm or ".." in Path(rel_norm).parts:
+                        continue
+                    top_dir = rel_norm.split("/", 1)[0]
+                    if top_dir in PROTECTED_TOP_DIRS or rel_norm in PROTECTED_REL_PATHS:
+                        continue
+                    dst = (root / rel_norm).resolve()
+                    if root not in dst.parents and dst != root:
+                        continue
+                    staged_files.append((rel_norm, zf.read(member)))
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError) as exc:
+            if isinstance(exc, LauncherError):
+                raise
+            raise LauncherError(f"更新包无法解析或已损坏，已中止覆盖：{exc}") from exc
+
+    if not staged_files:
+        raise LauncherError("更新归档包中未找到可覆盖的有效源码文件。")
+
+    # 2) 备份当前源码，便于写入失败时一键回滚
     with zipfile.ZipFile(backup_zip, "w", compression=zipfile.ZIP_DEFLATED) as bzf:
         for rel_target in ("claude_iso", "claude-iso.py", "claude-iso-gui.py", "requirements.txt"):
             p = root / rel_target
@@ -272,27 +305,27 @@ def _apply_archive_overlay(root: Path, zip_bytes: bytes) -> tuple[int, str]:
                     if child.is_file() and "__pycache__" not in child.parts:
                         bzf.write(child, child.relative_to(root).as_posix())
 
+    # 3) 写入目标文件（异常时从 backup_zip 自动回滚）
     updated_files = 0
-    with tempfile.TemporaryDirectory() as td:
-        tmp_zip = Path(td) / "release.zip"
-        tmp_zip.write_bytes(zip_bytes)
-        with zipfile.ZipFile(tmp_zip, "r") as zf:
-            names = [n for n in zf.namelist() if n and not n.endswith("/")]
-            top_prefix = names[0].split("/", 1)[0] + "/" if names and "/" in names[0] else ""
-            for member in names:
-                rel = member[len(top_prefix) :] if top_prefix and member.startswith(top_prefix) else member
-                rel_norm = rel.replace("\\", "/").lstrip("/")
-                if not rel_norm or ".." in Path(rel_norm).parts:
-                    continue
-                top_dir = rel_norm.split("/", 1)[0]
-                if top_dir in PROTECTED_TOP_DIRS or rel_norm in PROTECTED_REL_PATHS:
-                    continue
-                dst = (root / rel_norm).resolve()
-                if root not in dst.parents and dst != root:
-                    continue
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(zf.read(member))
-                updated_files += 1
+    try:
+        for rel_norm, content in staged_files:
+            dst = (root / rel_norm).resolve()
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+            updated_files += 1
+    except Exception as write_exc:
+        try:
+            with zipfile.ZipFile(backup_zip, "r") as bzf:
+                for name in bzf.namelist():
+                    if not name or name.endswith("/"):
+                        continue
+                    dst = (root / name).resolve()
+                    if root in dst.parents or dst == root:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(bzf.read(name))
+        except Exception:
+            pass
+        raise LauncherError(f"覆盖更新文件时出错（已尝试自动回滚备份）：{write_exc}") from write_exc
 
     return updated_files, backup_zip.name
 

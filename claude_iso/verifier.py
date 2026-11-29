@@ -821,23 +821,29 @@ def verify_account_egress(
     )
     if state_store:
         payload = result.to_state_dict()
-        prev = state_store.load(account.account_id).get("last_check")
-        if isinstance(prev, dict) and prev.get("actual_ip") == actual_ip:
-            # 轻量 30s IP 巡检或启动前快检未重测纯净度/Claude 连通性时，保留同 IP 已有体检结果不被清空
-            if not include_purity and payload.get("purity") is None and prev.get("purity"):
-                payload["purity"] = prev["purity"]
-            if not include_services and not payload.get("services") and prev.get("services"):
-                payload["services"] = prev["services"]
-        state_store.set_last_check(account.account_id, payload)
         ip_drifted = bool(
             account.strict_ip_lock
             and not force_skip_lock
             and actual_ip
             and actual_ip not in account.expected_exit_ips
         )
-        state_store.increment_guard_stats(
-            account.account_id,
-            egress_checks=1,
-            ip_drifts=1 if ip_drifted else 0,
-        )
+
+        def _commit_check(st: dict[str, Any]) -> None:
+            prev = st.get("last_check")
+            if isinstance(prev, dict) and prev.get("actual_ip") == actual_ip:
+                # 轻量 30s IP 巡检或启动前快检未重测纯净度/Claude 连通性时，保留同 IP 已有体检结果不被清空
+                if not include_purity and payload.get("purity") is None and prev.get("purity"):
+                    payload["purity"] = prev["purity"]
+                if not include_services and not payload.get("services") and prev.get("services"):
+                    payload["services"] = prev["services"]
+            st["last_check"] = payload
+            stats = state_store._normalize_guard_stats(st)
+            stats["today"]["egress_checks"] = int(stats["today"].get("egress_checks", 0)) + 1
+            stats["total"]["egress_checks"] = int(stats["total"].get("egress_checks", 0)) + 1
+            if ip_drifted:
+                stats["today"]["ip_drifts"] = int(stats["today"].get("ip_drifts", 0)) + 1
+                stats["total"]["ip_drifts"] = int(stats["total"].get("ip_drifts", 0)) + 1
+            st["guard_stats"] = stats
+
+        state_store.update(account.account_id, _commit_check)
     return result

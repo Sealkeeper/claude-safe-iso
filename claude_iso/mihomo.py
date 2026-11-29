@@ -334,13 +334,19 @@ def stop_mihomo(
     state_store: StateStore,
     purge_config: bool = True,
 ) -> bool:
-    """停止指定账号的 Mihomo 实例并可选清理含解析密钥的临时 config.yaml。"""
+    """停止指定账号的 Mihomo 实例：确认进程确实退出后才清理状态与临时配置，失败时保留追踪。"""
     state = state_store.load(account_id)
     info = state.get("mihomo")
     stopped = False
+    still_alive = False
 
     if info and info.get("pid"):
-        stopped = terminate_pid(int(info["pid"]), include_tree=True)
+        pid = int(info["pid"])
+        stopped = terminate_pid(pid, include_tree=True)
+        still_alive = is_pid_running(pid)
+        if still_alive:
+            # 进程顽固未退出时绝不清状态，保留 PID 追踪以便告警或再次停止
+            return False
 
     if purge_config and info and info.get("config_path"):
         cfg_file = Path(info["config_path"])

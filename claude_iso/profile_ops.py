@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import zipfile
 from datetime import datetime
@@ -119,7 +120,7 @@ def restore_profile_archive(
     state_store: StateStore,
     archive_name: str,
 ) -> dict[str, Any]:
-    """安全校验归档路径并将备份恢复到 runtime/profiles/<acc>。"""
+    """先完整解包并校验 ZIP 至临时目录，确认无损坏/无穿越后再原子替换（失败自动回滚保留原数据）。"""
     archives_dir = (global_cfg.runtime_dir / "archives").resolve()
     target_zip = (archives_dir / Path(archive_name).name).resolve()
     if target_zip.parent != archives_dir or not target_zip.is_file():
@@ -127,26 +128,58 @@ def restore_profile_archive(
     if not target_zip.name.startswith(f"{account.account_id}-"):
         raise ConfigError(f"归档 {archive_name} 不属于账号 {account.account_id}")
 
-    _stop_account_before_profile_op(account, global_cfg, state_store)
-
-    profile_dir = (global_cfg.runtime_dir / "profiles" / account.account_id).resolve()
-    if profile_dir.exists():
-        shutil.rmtree(profile_dir, ignore_errors=False)
-    ensure_dir(profile_dir)
+    profiles_root = ensure_dir((global_cfg.runtime_dir / "profiles").resolve())
+    profile_dir = (profiles_root / account.account_id).resolve()
+    stamp = f"{os.getpid()}-{datetime.now().strftime('%H%M%S%f')}"
+    staging_dir = (profiles_root / f".restore-tmp-{account.account_id}-{stamp}").resolve()
+    backup_dir = (profiles_root / f".restore-bak-{account.account_id}-{stamp}").resolve()
 
     restored_files = 0
-    with zipfile.ZipFile(target_zip, "r") as zf:
-        for member in zf.infolist():
-            dest = (profile_dir / member.filename).resolve()
-            if dest != profile_dir and profile_dir not in dest.parents:
-                raise ConfigError(f"检测到非法归档路径（已拦截目录穿越）：{member.filename}")
-            if member.is_dir():
-                ensure_dir(dest)
-                continue
-            ensure_dir(dest.parent)
-            with zf.open(member, "r") as src_fp, dest.open("wb") as dst_fp:
-                shutil.copyfileobj(src_fp, dst_fp)
-            restored_files += 1
+    try:
+        ensure_dir(staging_dir)
+        try:
+            with zipfile.ZipFile(target_zip, "r") as zf:
+                bad_member = zf.testzip()
+                if bad_member is not None:
+                    raise ConfigError(f"归档备份已损坏（校验失败文件：{bad_member}），已保留当前浏览器数据。")
+                for member in zf.infolist():
+                    dest = (staging_dir / member.filename).resolve()
+                    if dest != staging_dir and staging_dir not in dest.parents:
+                        raise ConfigError(f"检测到非法归档路径（已拦截目录穿越）：{member.filename}")
+                    if member.is_dir():
+                        ensure_dir(dest)
+                        continue
+                    ensure_dir(dest.parent)
+                    with zf.open(member, "r") as src_fp, dest.open("wb") as dst_fp:
+                        shutil.copyfileobj(src_fp, dst_fp)
+                    restored_files += 1
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError) as exc:
+            if isinstance(exc, ConfigError):
+                raise
+            raise ConfigError(f"归档备份无法读取或已损坏，已中止恢复并保留当前数据：{exc}") from exc
+
+        # ZIP 已 100% 校验并解包完整后，才停止账号并做可回滚的目录替换
+        _stop_account_before_profile_op(account, global_cfg, state_store)
+
+        moved_old = False
+        try:
+            if profile_dir.exists():
+                os.replace(profile_dir, backup_dir)
+                moved_old = True
+            os.replace(staging_dir, profile_dir)
+        except Exception as swap_exc:
+            if moved_old and backup_dir.exists() and not profile_dir.exists():
+                try:
+                    os.replace(backup_dir, profile_dir)
+                except OSError:
+                    pass
+            raise ConfigError(f"切换恢复目录失败，已自动回滚原配置：{swap_exc}") from swap_exc
+
+        if moved_old and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
     return {
         "account_id": account.account_id,

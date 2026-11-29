@@ -1570,6 +1570,243 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertEqual(ev.killed_pids, (55555,))
             m_kill.assert_any_call(55555, include_tree=True)
 
+    def test_v140_corrupt_archive_restore_preserves_existing_profile(self) -> None:
+        from claude_iso.config import ConfigError
+        from claude_iso.profile_ops import restore_profile_archive
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            # 准备当前正常登录数据
+            prof_file = app_cfg.global_cfg.runtime_dir / "profiles" / "acc1" / "chrome" / "Default" / "Cookies"
+            prof_file.parent.mkdir(parents=True, exist_ok=True)
+            prof_file.write_text("MUST-SURVIVE-COOKIES", encoding="utf-8")
+
+            # 写入一个损坏的 ZIP 备份
+            arch_dir = app_cfg.global_cfg.runtime_dir / "archives"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            bad_zip = arch_dir / "acc1-corrupt.zip"
+            bad_zip.write_bytes(b"PK\x03\x04NOT_A_VALID_ZIP_PAYLOAD")
+
+            with self.assertRaises(ConfigError):
+                restore_profile_archive(acc1, app_cfg.global_cfg, store, "acc1-corrupt.zip")
+
+            # 原浏览器数据 100% 完好无损
+            self.assertTrue(prof_file.is_file())
+            self.assertEqual(prof_file.read_text(encoding="utf-8"), "MUST-SURVIVE-COOKIES")
+
+    def test_v140_account_pid_prefix_boundary_no_cross_kill(self) -> None:
+        from claude_iso.monitor import ProcInfo, discover_account_pids
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            prof_base = (app_cfg.global_cfg.runtime_dir / "profiles").resolve()
+
+            procs = {
+                2001: ProcInfo(
+                    pid=2001,
+                    ppid=1,
+                    name="msedge.exe",
+                    cmdline=f'"msedge.exe" --user-data-dir="{prof_base / "acc1" / "edge"}"',
+                ),
+                2010: ProcInfo(
+                    pid=2010,
+                    ppid=1,
+                    name="msedge.exe",
+                    cmdline=f'"msedge.exe" --user-data-dir="{prof_base / "acc10" / "edge"}"',
+                ),
+            }
+            _, app_pids = discover_account_pids(acc1, app_cfg.global_cfg, {"apps": []}, procs)
+            self.assertIn(2001, app_pids)
+            self.assertNotIn(2010, app_pids)
+
+    def test_v140_prune_dead_apps_keeps_alive_sandbox_target(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td))
+            store.add_app(
+                "acc1",
+                {
+                    "kind": "edge_webapp",
+                    "pid": 1111,  # 假设为已退出的 Start.exe
+                    "sandbox_active": True,
+                    "sandbox_pids": [2222, 2223],  # 盒内真正活着的 Edge 进程
+                },
+            )
+            with patch("claude_iso.utils.is_pid_running", side_effect=lambda p: int(p) in (2222, 2223)):
+                pruned = store.prune_dead_apps("acc1")
+            self.assertEqual(len(pruned["apps"]), 1)
+            self.assertEqual(pruned["apps"][0]["pid"], 2222)
+            self.assertTrue(pruned["apps"][0]["sandbox_active"])
+
+    def test_v140_sandboxie_reload_failure_and_skip_unchanged_rewrite(self) -> None:
+        from unittest.mock import patch
+
+        from claude_iso.sandboxie import ensure_sandboxie_box
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+
+            fake_start = tmp / "Start.exe"
+            fake_ini = tmp / "SbieIni.exe"
+            fake_start.write_text("stub", encoding="utf-8")
+            fake_ini.write_text("stub", encoding="utf-8")
+            sb_stub = {
+                "installed": True,
+                "start_exe": str(fake_start),
+                "sbie_ini_exe": str(fake_ini),
+                "ini_path": str(tmp / "Sandboxie.ini"),
+                "installer_path": "",
+                "drv_running": True,
+                "svc_running": True,
+                "driver_healthy": True,
+                "driver_detail": "OK",
+            }
+
+            class _FakeRes:
+                def __init__(self, rc: int, out: str = "") -> None:
+                    self.returncode = rc
+                    self.stdout = out
+                    self.stderr = "reload denied" if rc else ""
+
+            # 1) /reload 返回非 0 必须报 applied=False
+            def _run_reload_fail(cmd, **kwargs):
+                if "/reload" in cmd:
+                    return _FakeRes(1)
+                return _FakeRes(0)
+
+            with patch("claude_iso.sandboxie.detect_sandboxie", return_value=sb_stub), patch(
+                "claude_iso.sandboxie.subprocess.run", side_effect=_run_reload_fail
+            ):
+                res_fail = ensure_sandboxie_box(acc1, app_cfg.global_cfg, apply_live=True, force_rewrite=True)
+            self.assertFalse(res_fail["applied"])
+            self.assertIn("/reload", res_fail["detail"])
+
+            # 2) 第二次配置未变且实时 WFP 核验通过时，必须跳过 19 次重复写入
+            with patch("claude_iso.sandboxie.detect_sandboxie", return_value=sb_stub), patch(
+                "claude_iso.sandboxie.verify_sandboxie_wfp_rules",
+                return_value={"ok": True, "wfp_enabled": True, "rules": [], "reason": "ok"},
+            ), patch("claude_iso.sandboxie.subprocess.run") as m_sub:
+                res_skip = ensure_sandboxie_box(acc1, app_cfg.global_cfg, apply_live=True)
+            self.assertTrue(res_skip["applied"])
+            self.assertTrue(res_skip.get("skipped_rewrite"))
+            m_sub.assert_not_called()
+
+    def test_v140_state_store_concurrency_and_stop_mihomo_retains_alive(self) -> None:
+        import threading
+        from unittest.mock import patch
+
+        from claude_iso.mihomo import stop_mihomo
+
+        with tempfile.TemporaryDirectory() as td:
+            store = StateStore(Path(td))
+            errors: list[Exception] = []
+
+            def _worker_checks() -> None:
+                try:
+                    for i in range(25):
+                        store.set_last_check("acc1", {"ok": True, "seq": i})
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            def _worker_mihomo() -> None:
+                try:
+                    for i in range(25):
+                        store.set_mihomo("acc1", {"pid": 9000 + i, "port": 18891})
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=_worker_checks)
+            t2 = threading.Thread(target=_worker_mihomo)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+            self.assertEqual(errors, [])
+            final_st = store.load("acc1")
+            self.assertIsNotNone(final_st["last_check"])
+            self.assertIsNotNone(final_st["mihomo"])
+
+            # terminate_pid 失败且进程仍存活时，stop_mihomo 绝不清空 mihomo 状态
+            with patch("claude_iso.mihomo.terminate_pid", return_value=False), patch(
+                "claude_iso.mihomo.is_pid_running", return_value=True
+            ):
+                stopped = stop_mihomo("acc1", store, purge_config=False)
+            self.assertFalse(stopped)
+            self.assertIsNotNone(store.load("acc1")["mihomo"])
+
+    def test_v140_cdp_handshake_no_frame_drop_and_updater_corrupt_zip(self) -> None:
+        import base64
+        import hashlib
+        import socket
+        import threading
+
+        from claude_iso.cdp_guard import WS_GUID, _read_ws_frame, _ws_handshake
+        from claude_iso.updater import _apply_archive_overlay
+        from claude_iso.utils import LauncherError
+
+        # 1) 模拟服务端把 HTTP 101 响应与首个 WebSocket 文本帧粘连在同一个包里发回
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+
+        def _ws_server() -> None:
+            conn, _ = srv.accept()
+            try:
+                req = conn.recv(4096).decode("latin-1")
+                sec_key = ""
+                for line in req.splitlines():
+                    if line.lower().startswith("sec-websocket-key:"):
+                        sec_key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(hashlib.sha1((sec_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+                http_101 = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+                payload = b'{"hello":"cdp"}'
+                ws_frame = bytes([0x81, len(payload)]) + payload
+                conn.sendall(http_101 + ws_frame)
+            finally:
+                conn.close()
+                srv.close()
+
+        th = threading.Thread(target=_ws_server, daemon=True)
+        th.start()
+        cli_sock = _ws_handshake(f"ws://127.0.0.1:{port}/devtools/browser/test", timeout=2.0)
+        try:
+            frame = _read_ws_frame(cli_sock)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame[0], 0x1)
+            self.assertEqual(frame[1], b'{"hello":"cdp"}')
+        finally:
+            cli_sock.close()
+        th.join(timeout=2.0)
+
+        # 2) 更新器遇到损坏 ZIP 时绝不破坏现有源码
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "claude_iso").mkdir()
+            init_f = root / "claude_iso" / "__init__.py"
+            init_f.write_text('__version__ = "1.4.0"\n', encoding="utf-8")
+            with self.assertRaises(LauncherError):
+                _apply_archive_overlay(root, b"CORRUPT_ZIP_DATA")
+            self.assertEqual(init_f.read_text(encoding="utf-8"), '__version__ = "1.4.0"\n')
+
 
 if __name__ == "__main__":
     unittest.main()

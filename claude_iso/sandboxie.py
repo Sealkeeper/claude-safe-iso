@@ -219,6 +219,7 @@ def build_sandboxie_entries(
         r"%LOCALAPPDATA%\Google\Chrome\User Data",
         r"%LOCALAPPDATA%\Microsoft\Edge\User Data",
         r"%APPDATA%\Claude",
+        r"%LOCALAPPDATA%\Claude",
         r"%USERPROFILE%\.claude",
     ):
         entries.append(("ClosedFilePath", closed, True))
@@ -265,9 +266,16 @@ def ensure_sandboxie_box(
     global_cfg: GlobalConfig,
     workspace_dir: Path | None = None,
     apply_live: bool = True,
+    force_rewrite: bool = False,
 ) -> dict[str, Any]:
-    """生成 Sandboxie 配置片段，并在检测到 SbieIni.exe 时自动写入/重载沙盒策略。"""
-    snippet_path = write_sandboxie_snippet(account, global_cfg, workspace_dir=workspace_dir)
+    """生成 Sandboxie 配置片段，并在规则变更或未生效时才实时写入并校验 /reload（避免每次启动重复 19 次外部调用）。"""
+    out_dir = ensure_dir(global_cfg.runtime_dir / "sandboxie")
+    snippet_path = out_dir / f"{account.account_id}.ini"
+    prev_snippet = snippet_path.read_text(encoding="utf-8", errors="replace") if snippet_path.is_file() else ""
+    new_snippet = render_sandboxie_section(account, global_cfg, workspace_dir=workspace_dir)
+    if new_snippet != prev_snippet:
+        snippet_path.write_text(new_snippet, encoding="utf-8")
+
     info = detect_sandboxie(global_cfg)
     box_name, entries = build_sandboxie_entries(account, global_cfg, workspace_dir=workspace_dir)
 
@@ -284,6 +292,20 @@ def ensure_sandboxie_box(
     sbie_ini = info["sbie_ini_exe"]
     start_exe = info["start_exe"]
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+    # 性能与防覆盖优化：若配置快照未变且实时反查全局 WFP 与沙盒规则均已生效，直接跳过 19 次重复写入
+    if not force_rewrite and prev_snippet == new_snippet:
+        live_chk = verify_sandboxie_wfp_rules(box_name, sbie_ini, account.mihomo_port)
+        if live_chk.get("ok"):
+            return {
+                "installed": True,
+                "applied": True,
+                "skipped_rewrite": True,
+                "needs_admin": False,
+                "box_name": box_name,
+                "snippet_path": str(snippet_path),
+                "detail": f"沙盒 [{box_name}] WFP 策略未变更且已生效，已跳过重复重写。",
+            }
 
     # 1) 关键：Sandboxie 驱动仅从 [GlobalSettings] 读取 NetworkEnableWFP=y（必须写全局节）
     res_global_wfp = subprocess.run(
@@ -339,21 +361,34 @@ def ensure_sandboxie_box(
             }
 
     if start_exe:
-        subprocess.run(
+        reload_res = subprocess.run(
             [start_exe, "/reload"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             creationflags=creationflags,
         )
+        if reload_res.returncode != 0:
+            err_msg = (reload_res.stderr or reload_res.stdout or "").strip() or f"exit={reload_res.returncode}"
+            return {
+                "installed": True,
+                "applied": False,
+                "needs_admin": True,
+                "box_name": box_name,
+                "snippet_path": str(snippet_path),
+                "detail": f"重载 Sandboxie 配置 (/reload) 失败 ({err_msg})，策略可能尚未生效。",
+            }
 
     return {
         "installed": True,
         "applied": True,
+        "skipped_rewrite": False,
         "needs_admin": False,
         "box_name": box_name,
         "snippet_path": str(snippet_path),
-        "detail": f"已实时写入并重载沙盒 [{box_name}]（WFP 仅放行 127.0.0.1:{account.mihomo_port}）。",
+        "detail": f"已实时写入并重载沙盒 [{box_name}]（全局 WFP + 仅放行 127.0.0.1:{account.mihomo_port}）。",
     }
 
 
@@ -518,11 +553,17 @@ def verify_box_process_containment(
                         matched_pids.append(pid)
                 if matched_pids:
                     new_matched = [p for p in matched_pids if p not in prior]
+                    reused = len(new_matched) == 0
                     return {
                         "verified": True,
                         "pids": last_pids,
                         "matched_pids": new_matched or matched_pids,
-                        "detail": f"已实测确认目标应用 ({'/'.join(norm_expected)}) 落入沙盒 [{box_name}]（匹配 {len(matched_pids)} 进程）",
+                        "reused_existing": reused,
+                        "detail": (
+                            f"已确认目标应用 ({'/'.join(norm_expected)}) 在沙盒 [{box_name}] 中复用已有实例（{len(matched_pids)} 进程）"
+                            if reused
+                            else f"已实测确认新启动目标应用 ({'/'.join(norm_expected)}) 落入沙盒 [{box_name}]（新增 {len(new_matched)} 进程）"
+                        ),
                     }
         time.sleep(poll_interval)
 
@@ -531,6 +572,7 @@ def verify_box_process_containment(
         "verified": False,
         "pids": last_pids,
         "matched_pids": [],
+        "reused_existing": False,
         "detail": f"等待 {timeout_sec:.1f}s 后未在沙盒 [{box_name}] 内检测到 {target_desc}",
     }
 

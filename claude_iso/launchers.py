@@ -358,11 +358,13 @@ def build_claude_desktop_spec(
     user_data_dir = base_dir / "UserData"
     cache_dir = base_dir / "Cache"
     appdata_dir = base_dir / "AppData"
+    webview2_dir = base_dir / "WebView2"
 
     if not dry_run:
         ensure_dir(user_data_dir)
         ensure_dir(cache_dir)
         ensure_dir(appdata_dir)
+        ensure_dir(webview2_dir)
 
     cmd = [
         str(exe),
@@ -384,6 +386,7 @@ def build_claude_desktop_spec(
 
     env = _base_proxy_env(account)
     env["CLAUDE_CONFIG_DIR"] = str(user_data_dir)
+    env["WEBVIEW2_USER_DATA_FOLDER"] = str(webview2_dir)
     if bool(account.claude_desktop.get("isolate_appdata", True)):
         env["APPDATA"] = str(appdata_dir)
 
@@ -707,10 +710,12 @@ def execute_launch(
 
     sandbox_verified = False
     sandbox_pids: list[int] = []
+    tracked_pid = proc.pid
+    reused_existing = False
     if is_sb_start and spec.sandbox_name:
-        if spec.kind == "chrome":
+        if spec.kind in ("chrome", "chrome_webapp"):
             expected_names: tuple[str, ...] = ("chrome.exe",)
-        elif spec.kind == "edge":
+        elif spec.kind in ("edge", "edge_webapp"):
             expected_names = ("msedge.exe",)
         elif spec.kind == "claude_desktop":
             expected_names = ("claude.exe", "claude-desktop.exe")
@@ -735,11 +740,17 @@ def execute_launch(
                 f"启动后沙盒入笼核验失败：{containment['detail']}，已中止启动防裸奔。"
             )
         sandbox_verified = True
-        sandbox_pids = list(containment["pids"])
+        matched_pids = list(containment.get("matched_pids") or [])
+        sandbox_pids = matched_pids or list(containment["pids"])
+        # 记录真实目标进程 PID（而非短命的 Start.exe 包装器 PID），防止 3s 后监管记录被误清理
+        if sandbox_pids:
+            tracked_pid = int(sandbox_pids[0])
+        reused_existing = bool(containment.get("reused_existing", False))
 
     record = {
         "kind": spec.kind,
-        "pid": proc.pid,
+        "pid": tracked_pid,
+        "launcher_pid": proc.pid,
         "profile_dir": str(spec.profile_dir) if spec.profile_dir else None,
         "container_name": spec.container_name,
         "wsl_distro": spec.wsl_distro,
@@ -747,6 +758,7 @@ def execute_launch(
         "sandbox_name": spec.sandbox_name,
         "sandbox_verified": sandbox_verified,
         "sandbox_pids": sandbox_pids,
+        "reused_existing": reused_existing,
         "cdp_port": spec.cdp_port,
         "started_at": now_iso(),
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -428,13 +429,21 @@ def _expand_descendants(root_pids: set[int], procs: dict[int, ProcInfo]) -> set[
     return result
 
 
+def _path_marker_in_cmdline(marker: str, norm_cmd: str) -> bool:
+    """按完整目录边界匹配命令行路径，彻底杜绝 acc1 误匹配 acc10 等前缀碰撞。"""
+    if not marker or not norm_cmd:
+        return False
+    pattern = re.escape(marker) + r"""(?:[\\/'"\s]|$)"""
+    return re.search(pattern, norm_cmd) is not None
+
+
 def discover_account_pids(
     account: AccountConfig,
     global_cfg: GlobalConfig,
     state: dict[str, Any],
     procs: dict[int, ProcInfo],
 ) -> tuple[set[int], set[int]]:
-    """归属该账号的 (mihomo_pids, app_pids)，覆盖浏览器/Electron 的子进程树与独立启动路径。"""
+    """归属该账号的 (mihomo_pids, app_pids)，按完整目录边界匹配并覆盖沙盒真实目标进程树。"""
     mihomo_roots: set[int] = set()
     app_roots: set[int] = set()
 
@@ -445,15 +454,18 @@ def discover_account_pids(
     for app in state.get("apps", []):
         if app.get("pid"):
             app_roots.add(int(app["pid"]))
+        for spid in app.get("sandbox_pids") or []:
+            if spid:
+                app_roots.add(int(spid))
 
     profile_marker = os.path.normcase(str((global_cfg.runtime_dir / "profiles" / account.account_id).resolve()))
     mihomo_marker = os.path.normcase(str((global_cfg.runtime_dir / "mihomo" / account.account_id).resolve()))
 
     for pid, proc in procs.items():
         norm_cmd = os.path.normcase(proc.cmdline)
-        if mihomo_marker in norm_cmd and "mihomo" in proc.name.lower():
+        if _path_marker_in_cmdline(mihomo_marker, norm_cmd) and "mihomo" in proc.name.lower():
             mihomo_roots.add(pid)
-        elif profile_marker in norm_cmd:
+        elif _path_marker_in_cmdline(profile_marker, norm_cmd):
             app_roots.add(pid)
 
     mihomo_pids = _expand_descendants(mihomo_roots, procs)
@@ -886,7 +898,7 @@ def collect_all_audits(
             and sb_info.get("installed")
             and sb_info.get("start_exe")
             and account.sandbox_mode != "process"
-            and (mihomo_st["running"] or bool(state.get("apps")))
+            and bool(state.get("apps"))
         ):
             box_name = account.sandbox_name or f"ClaudeIso_{account.account_id}"
             box_pids = set(list_sandboxie_box_pids(box_name, sb_info["start_exe"]))

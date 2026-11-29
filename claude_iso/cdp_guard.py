@@ -158,8 +158,9 @@ def _ws_handshake(ws_url: str, timeout: float = 3.0) -> socket.socket:
     sock.sendall("\r\n".join(req_lines).encode("ascii"))
 
     buf = bytearray()
-    while b"\r\n\r\n" not in buf:
-        chunk = sock.recv(4096)
+    # 逐字节读完 HTTP 101 响应头，避免把同 TCP 包中紧随其后的首帧 WebSocket 负载吞掉
+    while not buf.endswith(b"\r\n\r\n"):
+        chunk = sock.recv(1)
         if not chunk:
             sock.close()
             raise OSError("CDP WebSocket 握手响应为空")
@@ -168,7 +169,7 @@ def _ws_handshake(ws_url: str, timeout: float = 3.0) -> socket.socket:
             sock.close()
             raise OSError("CDP WebSocket 握手响应过长")
 
-    header_raw = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+    header_raw = bytes(buf[:-4]).decode("latin-1", errors="replace")
     status_line = header_raw.splitlines()[0] if header_raw else ""
     if "101" not in status_line:
         sock.close()
@@ -238,12 +239,17 @@ class CdpTimezoneGuard:
             self._cmd_id += 1
             return cur
 
+    def _send_frame(self, sock: socket.socket, payload_text: str, opcode: int = 0x1) -> None:
+        frame = _build_ws_client_frame(payload_text, opcode=opcode)
+        with self._lock:
+            sock.sendall(frame)
+
     def _send_cmd(self, sock: socket.socket, method: str, params: dict[str, Any], session_id: str | None = None) -> int:
         cid = self._next_id()
         msg: dict[str, Any] = {"id": cid, "method": method, "params": params}
         if session_id:
             msg["sessionId"] = session_id
-        sock.sendall(_build_ws_client_frame(json.dumps(msg)))
+        self._send_frame(sock, json.dumps(msg))
         return cid
 
     def _apply_to_session(self, sock: socket.socket, session_id: str | None) -> None:
@@ -259,7 +265,7 @@ class CdpTimezoneGuard:
             with self._lock:
                 if cmd["id"] >= self._cmd_id:
                     self._cmd_id = cmd["id"] + 1
-            sock.sendall(_build_ws_client_frame(json.dumps(cmd)))
+            self._send_frame(sock, json.dumps(cmd))
         self.applied_sessions.add(key)
 
     def _wait_browser_ws_url(self, max_wait_sec: float = 15.0) -> str | None:
@@ -308,7 +314,7 @@ class CdpTimezoneGuard:
                     break
                 if opcode == 0x9:
                     # 回复 Pong
-                    sock.sendall(_build_ws_client_frame(payload.decode("utf-8", errors="ignore"), opcode=0xA))
+                    self._send_frame(sock, payload.decode("utf-8", errors="ignore"), opcode=0xA)
                     continue
                 if opcode != 0x1:
                     continue

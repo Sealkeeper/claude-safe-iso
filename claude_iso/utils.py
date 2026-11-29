@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 try:
     import psutil  # type: ignore
@@ -460,8 +462,21 @@ def tail_file(path: Path, max_lines: int = 15) -> str:
         return ""
 
 
+_STATE_THREAD_LOCKS_GUARD = threading.Lock()
+_STATE_THREAD_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_state_thread_lock(lock_key: str) -> threading.RLock:
+    with _STATE_THREAD_LOCKS_GUARD:
+        lk = _STATE_THREAD_LOCKS.get(lock_key)
+        if lk is None:
+            lk = threading.RLock()
+            _STATE_THREAD_LOCKS[lock_key] = lk
+        return lk
+
+
 class StateStore:
-    """每账号独立的 JSON 运行时状态存储（原子写入）。"""
+    """每账号独立的 JSON 运行时状态存储（线程锁 + 跨进程文件锁 + 原子替换）。"""
 
     def __init__(self, runtime_dir: Path) -> None:
         self.runtime_dir = runtime_dir
@@ -470,7 +485,63 @@ class StateStore:
     def _path(self, account_id: str) -> Path:
         return self.state_dir / f"{account_id}.json"
 
-    def load(self, account_id: str) -> dict[str, Any]:
+    def _lock_path(self, account_id: str) -> Path:
+        return self.state_dir / f"{account_id}.lock"
+
+    @contextlib.contextmanager
+    def _account_lock(self, account_id: str, timeout_sec: float = 5.0) -> Iterator[None]:
+        """同时加进程内可重入线程锁与跨进程文件锁，防止并发读写互相覆盖。"""
+        lock_file = self._lock_path(account_id)
+        tlock = _get_state_thread_lock(str(lock_file.resolve()))
+        with tlock:
+            fp = None
+            locked = False
+            try:
+                fp = lock_file.open("a+b")
+                if os.name == "nt":
+                    import msvcrt
+
+                    deadline = time.monotonic() + timeout_sec
+                    while True:
+                        try:
+                            fp.seek(0)
+                            msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.015)
+                else:
+                    import fcntl  # type: ignore
+
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+                    locked = True
+            except OSError:
+                pass
+            try:
+                yield
+            finally:
+                if fp is not None:
+                    if locked:
+                        try:
+                            if os.name == "nt":
+                                import msvcrt
+
+                                fp.seek(0)
+                                msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+                            else:
+                                import fcntl  # type: ignore
+
+                                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                    try:
+                        fp.close()
+                    except OSError:
+                        pass
+
+    def _load_unlocked(self, account_id: str) -> dict[str, Any]:
         path = self._path(account_id)
         if not path.is_file():
             return {
@@ -499,24 +570,36 @@ class StateStore:
             "kill_events": [],
         }
 
-    def save(self, account_id: str, data: dict[str, Any]) -> None:
+    def _save_unlocked(self, account_id: str, data: dict[str, Any]) -> None:
         path = self._path(account_id)
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_name(f"{path.stem}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(
             json.dumps(data, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         os.replace(tmp, path)
 
+    def load(self, account_id: str) -> dict[str, Any]:
+        with self._account_lock(account_id):
+            return self._load_unlocked(account_id)
+
+    def save(self, account_id: str, data: dict[str, Any]) -> None:
+        with self._account_lock(account_id):
+            self._save_unlocked(account_id, data)
+
+    def update(self, account_id: str, mutator: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+        """在账号互斥锁内原子执行 read-modify-write，彻底避免并发覆盖。"""
+        with self._account_lock(account_id):
+            state = self._load_unlocked(account_id)
+            mutator(state)
+            self._save_unlocked(account_id, state)
+            return state
+
     def set_mihomo(self, account_id: str, info: dict[str, Any] | None) -> None:
-        state = self.load(account_id)
-        state["mihomo"] = info
-        self.save(account_id, state)
+        self.update(account_id, lambda st: st.__setitem__("mihomo", info))
 
     def set_last_check(self, account_id: str, check: dict[str, Any]) -> None:
-        state = self.load(account_id)
-        state["last_check"] = check
-        self.save(account_id, state)
+        self.update(account_id, lambda st: st.__setitem__("last_check", check))
 
     def append_kill_event(
         self,
@@ -525,17 +608,16 @@ class StateStore:
         max_items: int = 20,
     ) -> None:
         """记录主动熔断（Kill Switch）事件。"""
-        state = self.load(account_id)
-        events = list(state.get("kill_events") or [])
-        events.insert(0, event)
-        state["kill_events"] = events[:max_items]
-        self.save(account_id, state)
+        def _mut(state: dict[str, Any]) -> None:
+            events = list(state.get("kill_events") or [])
+            events.insert(0, event)
+            state["kill_events"] = events[:max_items]
+
+        self.update(account_id, _mut)
 
     def clear_kill_events(self, account_id: str) -> None:
         """清空指定账号的熔断历史记录。"""
-        state = self.load(account_id)
-        state["kill_events"] = []
-        self.save(account_id, state)
+        self.update(account_id, lambda st: st.__setitem__("kill_events", []))
 
     @staticmethod
     def _empty_guard_bucket() -> dict[str, int]:
@@ -546,21 +628,24 @@ class StateStore:
             "kill_blocks": 0,
         }
 
-    def get_guard_stats(self, account_id: str) -> dict[str, Any]:
-        """返回该账号今日（按本地日期自动归零）与累计的真实守护统计。"""
-        state = self.load(account_id)
+    @classmethod
+    def _normalize_guard_stats(cls, state: dict[str, Any]) -> dict[str, Any]:
         raw = state.get("guard_stats") if isinstance(state.get("guard_stats"), dict) else {}
         today_str = datetime.now().strftime("%Y-%m-%d")
-        total = {**self._empty_guard_bucket(), **(raw.get("total") or {})}
+        total = {**cls._empty_guard_bucket(), **(raw.get("total") or {})}
         if raw.get("today_date") == today_str:
-            today = {**self._empty_guard_bucket(), **(raw.get("today") or {})}
+            today = {**cls._empty_guard_bucket(), **(raw.get("today") or {})}
         else:
-            today = self._empty_guard_bucket()
+            today = cls._empty_guard_bucket()
         return {
             "today_date": today_str,
             "today": {k: int(v or 0) for k, v in today.items()},
             "total": {k: int(v or 0) for k, v in total.items()},
         }
+
+    def get_guard_stats(self, account_id: str) -> dict[str, Any]:
+        """返回该账号今日（按本地日期自动归零）与累计的真实守护统计。"""
+        return self._normalize_guard_stats(self.load(account_id))
 
     def increment_guard_stats(
         self,
@@ -572,58 +657,93 @@ class StateStore:
         kill_blocks: int = 0,
     ) -> dict[str, Any]:
         """原子累加该账号的今日与累计真实守护统计。"""
-        state = self.load(account_id)
-        stats = self.get_guard_stats(account_id)
-        deltas = {
-            "direct_leaks": int(direct_leaks),
-            "ip_drifts": int(ip_drifts),
-            "egress_checks": int(egress_checks),
-            "kill_blocks": int(kill_blocks),
-        }
-        for key, inc in deltas.items():
-            if inc > 0:
-                stats["today"][key] = int(stats["today"].get(key, 0)) + inc
-                stats["total"][key] = int(stats["total"].get(key, 0)) + inc
-        state["guard_stats"] = stats
-        self.save(account_id, state)
-        return stats
+        result_holder: dict[str, Any] = {}
+
+        def _mut(state: dict[str, Any]) -> None:
+            stats = self._normalize_guard_stats(state)
+            deltas = {
+                "direct_leaks": int(direct_leaks),
+                "ip_drifts": int(ip_drifts),
+                "egress_checks": int(egress_checks),
+                "kill_blocks": int(kill_blocks),
+            }
+            for key, inc in deltas.items():
+                if inc > 0:
+                    stats["today"][key] = int(stats["today"].get(key, 0)) + inc
+                    stats["total"][key] = int(stats["total"].get(key, 0)) + inc
+            state["guard_stats"] = stats
+            result_holder["stats"] = stats
+
+        self.update(account_id, _mut)
+        return result_holder["stats"]
+
+    @staticmethod
+    def _is_app_item_alive(item: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """判断应用监管记录是否仍存活：兼容 Start.exe 退出但沙盒内目标进程仍运行的场景。"""
+        pid = item.get("pid")
+        raw_sb_pids = item.get("sandbox_pids") or []
+        alive_sb_pids = [int(p) for p in raw_sb_pids if p and is_pid_running(int(p))]
+
+        if pid and is_pid_running(int(pid)):
+            if raw_sb_pids and len(alive_sb_pids) != len(raw_sb_pids):
+                updated = dict(item)
+                updated["sandbox_pids"] = alive_sb_pids
+                return True, updated
+            return True, item
+
+        if alive_sb_pids:
+            updated = dict(item)
+            updated["pid"] = alive_sb_pids[0]
+            updated["sandbox_pids"] = alive_sb_pids
+            return True, updated
+
+        if item.get("container_name") and not pid:
+            return True, item
+
+        return False, item
 
     def add_app(self, account_id: str, app_record: dict[str, Any]) -> None:
-        state = self.load(account_id)
-        apps = [
-            item
-            for item in state.get("apps", [])
-            if item.get("pid") != app_record.get("pid")
-            and (
-                not item.get("pid")
-                or is_pid_running(int(item["pid"]))
-                or item.get("container_name")
-            )
-        ]
-        apps.append(app_record)
-        state["apps"] = apps
-        self.save(account_id, state)
+        def _mut(state: dict[str, Any]) -> None:
+            new_pid = app_record.get("pid")
+            new_kind = app_record.get("kind")
+            apps: list[dict[str, Any]] = []
+            for item in state.get("apps", []):
+                if not isinstance(item, dict):
+                    continue
+                if new_pid and item.get("pid") == new_pid and item.get("kind") == new_kind:
+                    continue
+                alive, updated = self._is_app_item_alive(item)
+                if alive:
+                    apps.append(updated)
+            apps.append(app_record)
+            state["apps"] = apps
+
+        self.update(account_id, _mut)
 
     def prune_dead_apps(self, account_id: str) -> dict[str, Any]:
-        state = self.load(account_id)
-        changed = False
+        with self._account_lock(account_id):
+            state = self._load_unlocked(account_id)
+            changed = False
 
-        mihomo = state.get("mihomo")
-        if mihomo and not is_pid_running(mihomo.get("pid")):
-            state["mihomo"] = None
-            changed = True
-
-        alive_apps: list[dict[str, Any]] = []
-        for item in state.get("apps", []):
-            pid = item.get("pid")
-            if pid and is_pid_running(int(pid)):
-                alive_apps.append(item)
-            elif item.get("container_name") and not pid:
-                alive_apps.append(item)
-            else:
+            mihomo = state.get("mihomo")
+            if mihomo and not is_pid_running(mihomo.get("pid")):
+                state["mihomo"] = None
                 changed = True
 
-        if changed:
-            state["apps"] = alive_apps
-            self.save(account_id, state)
-        return state
+            alive_apps: list[dict[str, Any]] = []
+            for item in state.get("apps", []):
+                if not isinstance(item, dict):
+                    changed = True
+                    continue
+                alive, updated = self._is_app_item_alive(item)
+                if alive:
+                    if updated is not item:
+                        changed = True
+                    alive_apps.append(updated)
+                else:
+                    changed = True
+
+            if changed:
+                state["apps"] = alive_apps
+                self._save_unlocked(account_id, state)
+            return state
