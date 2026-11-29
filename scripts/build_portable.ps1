@@ -23,6 +23,12 @@ $DistRoot = Join-Path $ProjectRoot "dist\ClaudeSafe-Portable"
 if (Test-Path $DistRoot) { Remove-Item $DistRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $DistRoot -Force | Out-Null
 
+# 使用绝对路径传参，避免 PyInstaller 6 在 --specpath 指向子目录时按 spec 目录解析相对路径导致找不到 claude_iso\ui
+$UiSrc = Join-Path $ProjectRoot "claude_iso\ui"
+$IconSrc = Join-Path $ProjectRoot "assets\claude-iso.ico"
+$AssetsSrc = Join-Path $ProjectRoot "assets"
+$EntrySrc = Join-Path $ProjectRoot "claude-iso-gui.py"
+
 $ArgsList = @(
     "--noconfirm",
     "--clean",
@@ -32,18 +38,18 @@ $ArgsList = @(
     "--distpath", $DistRoot,
     "--workpath", $WorkPath,
     "--specpath", $WorkPath,
-    "--add-data", "claude_iso\ui;claude_iso\ui"
+    "--add-data", "$UiSrc;claude_iso\ui"
 )
 
-if (Test-Path "assets\claude-iso.ico") {
-    $ArgsList += @("--icon", "assets\claude-iso.ico")
+if (Test-Path $IconSrc) {
+    $ArgsList += @("--icon", $IconSrc)
 }
-if (Test-Path "assets") {
-    $ArgsList += @("--add-data", "assets;assets")
+if (Test-Path $AssetsSrc) {
+    $ArgsList += @("--add-data", "$AssetsSrc;assets")
 }
 
 Write-Host "[build] 正在打包 PySide6 + QtWebEngine 客户端..." -ForegroundColor Cyan
-python -m PyInstaller @ArgsList "claude-iso-gui.py"
+python -m PyInstaller @ArgsList $EntrySrc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $AppOut = Join-Path $DistRoot "ClaudeSafe"

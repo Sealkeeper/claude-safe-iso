@@ -223,7 +223,13 @@ def _apply_sandbox_wrapper(
                 if apply_res.get("wfp_reason"):
                     notes.append(str(apply_res["wfp_reason"]))
             elif sb.get("sbie_ini_exe"):
-                wfp_chk = verify_sandboxie_wfp_rules(box_name, sb["sbie_ini_exe"], account.mihomo_port)
+                expected_cdp = account.cdp_port if (account.cdp_timezone_override and account.cdp_port > 0) else None
+                wfp_chk = verify_sandboxie_wfp_rules(
+                    box_name,
+                    sb["sbie_ini_exe"],
+                    account.mihomo_port,
+                    expected_cdp_port=expected_cdp,
+                )
                 if not wfp_chk.get("ok"):
                     raise LauncherError(
                         f"沙盒 [{box_name}] WFP 实时核验未通过，已中止启动：{wfp_chk.get('reason')}"

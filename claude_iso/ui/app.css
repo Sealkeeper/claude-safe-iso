@@ -942,6 +942,17 @@ html, body {
   vertical-align: middle;
 }
 
+.verify-aux {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
 .verify-opt {
   border: none;
   background: transparent;

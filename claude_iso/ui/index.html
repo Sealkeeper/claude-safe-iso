@@ -172,12 +172,12 @@
                     <button type="button" class="btn btn-secondary split-caret" id="btnVerifyMenuToggle" title="选择第三方复验网站">▾</button>
                     <div class="verify-dropdown hidden" id="verifyDropdown">
                       <button type="button" class="verify-opt" data-verify-site="egress">
-                        <strong>Egress 综合打分站 <span class="verify-rec">推荐</span></strong>
-                        <span>综合打分制 · 建议 ≥ 70 分（B 级以上），无 WebRTC / 时区红字</span>
+                        <strong>Egress 综合打分站 <span class="verify-rec">主判标准</span></strong>
+                        <span>含 Turnstile 实测与原生/广播识别 · 建议 ≥ 70 分（B 级以上）且 Turnstile 通过、无红字</span>
                       </button>
                       <button type="button" class="verify-opt" data-verify-site="ip_net_coffee">
-                        <strong>Claude 专项体检 (ip.net.coffee)</strong>
-                        <span>逐项核验制 · 信任分 ≥ 70，支持地区、安全项与防漏全绿即可</span>
+                        <strong>ip.net.coffee <span class="verify-aux">辅助测漏</span></strong>
+                        <span>侧重 Claude 连通与 DNS/WebRTC 测漏（不测 Turnstile，机房/广播段也可能高分；请结合 Egress 与非 Hosting 属性判断）</span>
                       </button>
                     </div>
                   </div>

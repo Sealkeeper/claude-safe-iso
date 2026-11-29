@@ -364,12 +364,20 @@ def load_config(
         raise ConfigError("配置项 accounts 不能为空。")
 
     used_ports: dict[int, str] = {}
+    used_acc_ids_lower: dict[str, str] = {}
+    used_sandbox_names_lower: dict[str, str] = {}
     accounts: dict[str, AccountConfig] = {}
 
     for acc_idx, (acc_id_raw, raw_acc) in enumerate(raw_accounts.items()):
         acc_id = str(acc_id_raw).strip()
         if not ACCOUNT_ID_RE.match(acc_id):
             raise ConfigError(f"账号名不合法（仅允许字母/数字/_/-）：{acc_id!r}")
+        acc_key_lower = acc_id.lower()
+        if acc_key_lower in used_acc_ids_lower:
+            raise ConfigError(
+                f"账号 ID 大小写冲突（Windows 目录与沙盒名不区分大小写）：{acc_id!r} 与 {used_acc_ids_lower[acc_key_lower]!r} 会共用同一隔离目录。"
+            )
+        used_acc_ids_lower[acc_key_lower] = acc_id
         if not isinstance(raw_acc, dict):
             raise ConfigError(f"账号 {acc_id} 配置必须为映射结构。")
 
@@ -466,6 +474,12 @@ def load_config(
                 f"账号 {acc_id} 的 sandbox_mode 仅支持 auto / sandboxie / process，当前：{sandbox_mode!r}"
             )
         sandbox_name = str(raw_acc.get("sandbox_name") or f"ClaudeIso_{acc_id}").strip()
+        sb_key_lower = sandbox_name.lower()
+        if sb_key_lower in used_sandbox_names_lower:
+            raise ConfigError(
+                f"Sandboxie 沙盒名冲突：{acc_id}.sandbox_name ({sandbox_name!r}) 已被账号 {used_sandbox_names_lower[sb_key_lower]!r} 使用，禁止多账号共用同一沙盒。"
+            )
+        used_sandbox_names_lower[sb_key_lower] = acc_id
 
         expected_ips = _normalize_expected_ips(raw_acc.get("expected_exit_ip"), acc_id)
         expected_country_raw = raw_acc.get("expected_country")

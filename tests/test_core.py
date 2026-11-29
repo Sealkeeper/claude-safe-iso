@@ -1962,6 +1962,72 @@ class V11UxUpgradeTests(unittest.TestCase):
         self.assertEqual(len(observed_peer_port), 1)
         self.assertTrue(59410 <= observed_peer_port[0] <= 59417)
 
+    def test_v144_case_insensitive_isolation_uniqueness_and_strict_wfp_whitelist(self) -> None:
+        from unittest.mock import patch
+
+        from claude_iso.config import ConfigError
+        from claude_iso.sandboxie import verify_sandboxie_wfp_rules
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+
+            # 1) 账号 ID 仅大小写不同（acc1 vs Acc1）在 Windows 下会共用目录与沙盒，必须拒绝
+            raw_ci = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            acc2_copy = dict(raw_ci["accounts"].pop("acc2"))
+            raw_ci["accounts"]["Acc1"] = acc2_copy
+            bad_ci_cfg = tmp / "bad_ci.yaml"
+            bad_ci_cfg.write_text(yaml.safe_dump(raw_ci, sort_keys=False), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(config_path=bad_ci_cfg, secrets_path=sec_path)
+
+            # 2) 不同账号显式配置了重名 sandbox_name（不区分大小写）必须拒绝
+            raw_sb = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw_sb["accounts"]["acc1"]["sandbox_name"] = "SharedBox"
+            raw_sb["accounts"]["acc2"]["sandbox_name"] = "sharedbox"
+            bad_sb_cfg = tmp / "bad_sb.yaml"
+            bad_sb_cfg.write_text(yaml.safe_dump(raw_sb, sort_keys=False), encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(config_path=bad_sb_cfg, secrets_path=sec_path)
+
+            # 3) WFP 核验遇到多出预期外的 Allow 规则必须失败，仅精确命中白名单时才通过
+            fake_ini = tmp / "SbieIni.exe"
+            fake_ini.write_text("stub", encoding="utf-8")
+
+            class _FakeRes:
+                def __init__(self, out: str) -> None:
+                    self.returncode = 0
+                    self.stdout = out
+                    self.stderr = ""
+
+            def _run_with_extra_allow(cmd, **kwargs):
+                if cmd[1:4] == ["query", "GlobalSettings", "NetworkEnableWFP"]:
+                    return _FakeRes("y\n")
+                return _FakeRes(
+                    "*,Allow;Address=127.0.0.1;Port=17891;Protocol=TCP\n"
+                    "*,Allow;Address=127.0.0.1;Port=56640-56671;Protocol=TCP\n"
+                    "*,Allow;Address=8.8.8.8;Port=443;Protocol=TCP\n"
+                    "*,Block\n"
+                )
+
+            with patch("claude_iso.sandboxie.subprocess.run", side_effect=_run_with_extra_allow):
+                bad_wfp = verify_sandboxie_wfp_rules("ClaudeIso_acc1", fake_ini, 17891, expected_cdp_port=37891)
+            self.assertFalse(bad_wfp["ok"])
+            self.assertIn("预期外", bad_wfp["reason"])
+
+            def _run_exact_whitelist(cmd, **kwargs):
+                if cmd[1:4] == ["query", "GlobalSettings", "NetworkEnableWFP"]:
+                    return _FakeRes("y\n")
+                return _FakeRes(
+                    "*,Allow;Address=127.0.0.1;Port=17891;Protocol=TCP\n"
+                    "*,Allow;Address=127.0.0.1;Port=56640-56671;Protocol=TCP\n"
+                    "*,Block\n"
+                )
+
+            with patch("claude_iso.sandboxie.subprocess.run", side_effect=_run_exact_whitelist):
+                ok_wfp = verify_sandboxie_wfp_rules("ClaudeIso_acc1", fake_ini, 17891, expected_cdp_port=37891)
+            self.assertTrue(ok_wfp["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

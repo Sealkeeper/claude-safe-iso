@@ -301,8 +301,14 @@ def ensure_sandboxie_box(
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
     # 性能与防覆盖优化：若配置快照未变且实时反查全局 WFP 与沙盒规则均已生效，直接跳过 19 次重复写入
+    expected_cdp = account.cdp_port if (account.cdp_timezone_override and account.cdp_port > 0) else None
     if not force_rewrite and prev_snippet == new_snippet:
-        live_chk = verify_sandboxie_wfp_rules(box_name, sbie_ini, account.mihomo_port)
+        live_chk = verify_sandboxie_wfp_rules(
+            box_name,
+            sbie_ini,
+            account.mihomo_port,
+            expected_cdp_port=expected_cdp,
+        )
         if live_chk.get("ok"):
             return {
                 "installed": True,
@@ -405,8 +411,9 @@ def verify_sandboxie_wfp_rules(
     box_name: str,
     sbie_ini_exe: Path | str,
     expected_port: int,
+    expected_cdp_port: int | None = None,
 ) -> dict[str, Any]:
-    """向 SbieIni.exe 实时反查全局内核 WFP 开关（[GlobalSettings]）与账号沙盒网络阻断规则。"""
+    """向 SbieIni.exe 实时反查全局内核 WFP 开关（[GlobalSettings]）与账号沙盒网络阻断白名单（拒绝任何预期外放行规则）。"""
     ini_bin = Path(sbie_ini_exe)
     if not ini_bin.is_file():
         return {"ok": False, "wfp_enabled": False, "rules": [], "reason": "未找到 SbieIni.exe，无法核验已生效的 WFP 策略"}
@@ -440,22 +447,35 @@ def verify_sandboxie_wfp_rules(
     if rc_net != 0 or not net_vals:
         return {"ok": False, "wfp_enabled": True, "rules": [], "reason": f"沙盒 [{box_name}] 缺少 NetworkAccess 规则"}
 
-    has_default_block = any(v.replace(" ", "").lower() == "*,block" for v in net_vals)
-    port_token = f"port={expected_port};"
-    has_expected_port = any(
-        "127.0.0.1" in v and port_token in v.lower() and "allow" in v.lower()
-        for v in net_vals
-    )
+    norm = lambda s: s.replace(" ", "").lower()
+    expected_mihomo_rule = f"*,allow;address=127.0.0.1;port={int(expected_port)};protocol=tcp"
+    allowed_set = {"*,block", expected_mihomo_rule}
+    if expected_cdp_port is not None and int(expected_cdp_port) > 0:
+        c_start, c_end = cdp_client_port_range(int(expected_cdp_port))
+        allowed_set.add(f"*,allow;address=127.0.0.1;port={c_start}-{c_end};protocol=tcp")
+
+    norm_vals = [norm(v) for v in net_vals]
+    has_default_block = "*,block" in norm_vals
+    has_expected_port = expected_mihomo_rule in norm_vals
+    unexpected_rules = [raw for raw, nv in zip(net_vals, norm_vals) if nv not in allowed_set]
+
     if not has_default_block:
         return {"ok": False, "wfp_enabled": True, "rules": net_vals, "reason": f"沙盒 [{box_name}] 缺少默认阻断规则 NetworkAccess=*,Block"}
     if not has_expected_port:
         return {"ok": False, "wfp_enabled": True, "rules": net_vals, "reason": f"沙盒 [{box_name}] 未放行专属代理端口 127.0.0.1:{expected_port}"}
+    if unexpected_rules:
+        return {
+            "ok": False,
+            "wfp_enabled": True,
+            "rules": net_vals,
+            "reason": f"沙盒 [{box_name}] 存在预期外的 NetworkAccess 规则（可能破坏出站收口）：{'; '.join(unexpected_rules)}",
+        }
 
     return {
         "ok": True,
         "wfp_enabled": True,
         "rules": net_vals,
-        "reason": f"全局内核 WFP ([GlobalSettings]=y) 与沙盒策略 (默认 *,Block，仅放行 :{expected_port}) 核验通过",
+        "reason": f"全局内核 WFP ([GlobalSettings]=y) 与严格白名单 (默认 *,Block，仅放行 :{expected_port}) 核验通过",
     }
 
 
