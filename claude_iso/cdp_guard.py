@@ -468,70 +468,86 @@ class CdpTimezoneGuard:
                     self._apply_to_session(sock, sess, target_type=ttype, target_url=turl)
 
     def _run_loop(self) -> None:
-        ws_url = self._wait_browser_ws_url(max_wait_sec=15.0)
-        if not ws_url or self._stop_evt.is_set():
-            if not self._stop_evt.is_set():
-                self.last_error = f"127.0.0.1:{self.cdp_port} CDP 端口未就绪"
-            return
+        # 首次启动等待最长 15s；若中途 WebSocket 意外断开但浏览器 CDP 仍存活，按指数退避自动重连
+        retry_delays = (0.4, 0.8, 1.5, 2.5, 4.0)
+        attempt = 0
+        had_connected = False
 
-        sock: socket.socket | None = None
-        try:
-            sock = _ws_handshake(
-                ws_url,
-                timeout=3.0,
-                src_range=self._src_range,
-                src_offset=self._src_cursor,
-            )
-            self._src_cursor += 1
-            sock.settimeout(1.5)
-            with self._lock:
-                self._sock = sock
-            self.connected = True
-            self.last_error = None
+        while not self._stop_evt.is_set():
+            wait_sec = 15.0 if not had_connected else 3.0
+            ws_url = self._wait_browser_ws_url(max_wait_sec=wait_sec)
+            if not ws_url or self._stop_evt.is_set():
+                if not self._stop_evt.is_set() and not had_connected:
+                    self.last_error = f"127.0.0.1:{self.cdp_port} CDP 端口未就绪"
+                return
 
-            # 启用扁平化自动附着并枚举现有页面/Worker，绝不发送 Runtime.enable
-            self._send_cmd(
-                sock,
-                "Target.setAutoAttach",
-                {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
-            )
-            get_targets_id = self._send_cmd(sock, "Target.getTargets", {})
+            sock: socket.socket | None = None
+            try:
+                sock = _ws_handshake(
+                    ws_url,
+                    timeout=3.0,
+                    src_range=self._src_range,
+                    src_offset=self._src_cursor,
+                )
+                self._src_cursor += 1
+                sock.settimeout(1.5)
+                with self._lock:
+                    self._sock = sock
+                self.connected = True
+                had_connected = True
+                attempt = 0
+                self.last_error = None
+                self.applied_sessions.clear()
 
-            while not self._stop_evt.is_set():
-                try:
-                    frame = _read_ws_frame(sock)
-                except (TimeoutError, socket.timeout):
-                    continue
-                if frame is None:
-                    break
-                opcode, payload = frame
-                if opcode == 0x8:
-                    break
-                if opcode == 0x9:
-                    # 回复 Pong
-                    self._send_frame(sock, payload.decode("utf-8", errors="ignore"), opcode=0xA)
-                    continue
-                if opcode != 0x1:
-                    continue
+                # 启用扁平化自动附着并枚举现有页面/Worker，绝不发送 Runtime.enable
+                self._send_cmd(
+                    sock,
+                    "Target.setAutoAttach",
+                    {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True},
+                )
+                get_targets_id = self._send_cmd(sock, "Target.getTargets", {})
 
-                try:
-                    event = json.loads(payload.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(event, dict):
-                    self._handle_cdp_event(sock, event, get_targets_id)
-        except Exception as exc:  # noqa: BLE001
-            if not self._stop_evt.is_set():
-                self.last_error = str(exc)
-        finally:
-            self.connected = False
-            with self._lock:
-                self._sock = None
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
+                while not self._stop_evt.is_set():
+                    try:
+                        frame = _read_ws_frame(sock)
+                    except (TimeoutError, socket.timeout):
+                        continue
+                    if frame is None:
+                        break
+                    opcode, payload = frame
+                    if opcode == 0x8:
+                        break
+                    if opcode == 0x9:
+                        # 回复 Pong
+                        self._send_frame(sock, payload.decode("utf-8", errors="ignore"), opcode=0xA)
+                        continue
+                    if opcode != 0x1:
+                        continue
+
+                    try:
+                        event = json.loads(payload.decode("utf-8", errors="replace"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(event, dict):
+                        self._handle_cdp_event(sock, event, get_targets_id)
+            except Exception as exc:  # noqa: BLE001
+                if not self._stop_evt.is_set():
+                    self.last_error = str(exc)
+            finally:
+                self.connected = False
+                with self._lock:
+                    self._sock = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+            if self._stop_evt.is_set() or attempt >= len(retry_delays):
+                return
+            delay = retry_delays[attempt]
+            attempt += 1
+            self._stop_evt.wait(delay)
 
 
 _GUARDS_LOCK = threading.Lock()

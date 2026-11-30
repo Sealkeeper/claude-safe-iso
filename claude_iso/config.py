@@ -374,6 +374,13 @@ def load_config(
     used_acc_ids_lower: dict[str, str] = {}
     used_env_prefixes: dict[str, str] = {}
     used_sandbox_names_lower: dict[str, str] = {}
+    used_exit_ips: dict[str, str] = {}
+    used_exit_subnets24: dict[str, str] = {}
+    doc_placeholder_nets = (
+        ipaddress.ip_network("192.0.2.0/24"),
+        ipaddress.ip_network("198.51.100.0/24"),
+        ipaddress.ip_network("203.0.113.0/24"),
+    )
     accounts: dict[str, AccountConfig] = {}
 
     for acc_idx, (acc_id_raw, raw_acc) in enumerate(raw_accounts.items()):
@@ -496,6 +503,30 @@ def load_config(
         used_sandbox_names_lower[sb_key_lower] = acc_id
 
         expected_ips = _normalize_expected_ips(raw_acc.get("expected_exit_ip"), acc_id)
+        acc_enabled = bool(raw_acc.get("enabled", True))
+        if acc_enabled:
+            for eip in expected_ips:
+                try:
+                    ip_obj = ipaddress.ip_address(eip)
+                except ValueError:
+                    continue
+                if any(ip_obj in net for net in doc_placeholder_nets):
+                    continue
+                if eip in used_exit_ips:
+                    raise ConfigError(
+                        f"出口 IP 冲突：账号 {acc_id!r} 与 {used_exit_ips[eip]!r} 共用同一锁死出口 IP ({eip})，"
+                        "多账号禁止复用同一 IP 以防风控连坐。"
+                    )
+                used_exit_ips[eip] = acc_id
+                if isinstance(ip_obj, ipaddress.IPv4Address):
+                    subnet24 = str(ipaddress.ip_network(f"{eip}/24", strict=False))
+                    other_acc = used_exit_subnets24.get(subnet24)
+                    if other_acc and other_acc != acc_id:
+                        warnings.append(
+                            f"账号 {acc_id} 与 {other_acc} 的锁死出口 IP 位于同一 /24 网段 ({subnet24})，建议分散到不同网段以降低关联风险。"
+                        )
+                    else:
+                        used_exit_subnets24[subnet24] = acc_id
         expected_country_raw = raw_acc.get("expected_country")
         expected_country = str(expected_country_raw).strip().upper() if expected_country_raw else None
 

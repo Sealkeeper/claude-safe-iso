@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import zipfile
 from datetime import datetime
@@ -90,15 +91,25 @@ def archive_and_reset_account_profile(
     }
 
 
+def _archive_belongs_to_account(filename: str, account_id: str) -> bool:
+    """严格按 `{account_id}-YYYYMMDD-HHMMSS.zip` 归属判定，彻底杜绝 `acc1` 与 `acc1-test` 归档串号。"""
+    pattern = rf"^{re.escape(account_id)}-\d{{8}}-\d{{6}}(?:-\d+)?\.zip$"
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    return bool(re.match(pattern, filename, flags=flags))
+
+
 def list_profile_archives(account_id: str, global_cfg: GlobalConfig) -> list[dict[str, Any]]:
     """列出指定账号的 Profile 归档备份，按修改时间倒序返回。"""
     archives_dir = global_cfg.runtime_dir / "archives"
     if not archives_dir.is_dir():
         return []
-    prefix = f"{account_id}-"
     items: list[dict[str, Any]] = []
     for zpath in sorted(
-        (p for p in archives_dir.glob(f"{prefix}*.zip") if p.is_file()),
+        (
+            p
+            for p in archives_dir.glob("*.zip")
+            if p.is_file() and _archive_belongs_to_account(p.name, account_id)
+        ),
         key=lambda p: p.stat().st_mtime,
         reverse=True,
     ):
@@ -125,7 +136,7 @@ def restore_profile_archive(
     target_zip = (archives_dir / Path(archive_name).name).resolve()
     if target_zip.parent != archives_dir or not target_zip.is_file():
         raise ConfigError(f"未找到指定归档备份：{archive_name}")
-    if not target_zip.name.startswith(f"{account.account_id}-"):
+    if not _archive_belongs_to_account(target_zip.name, account.account_id):
         raise ConfigError(f"归档 {archive_name} 不属于账号 {account.account_id}")
 
     profiles_root = ensure_dir((global_cfg.runtime_dir / "profiles").resolve())

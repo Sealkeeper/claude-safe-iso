@@ -4,14 +4,14 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://www.python.org/)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#)
 
-轻量、开源、可审计的 Windows 本地多账号隔离启动器（`v1.5.1`），为每个账号（`acc1` / `acc2` / `acc3`...）提供独立 **Mihomo 代理通道（默认 2 步直连静态住宅出口，可选第一跳中转加速）**、**Sandboxie-Plus WFP 内核级 Fail-Closed 沙盒硬隔离**、**Chromium 原生 CDP 引擎级零首屏竞态时区/语言覆写**、**Claude Desktop 本机时区硬性门禁（GUI + CLI 同步）**、**Win32 原生 `iphlpapi.dll` 零 fork 防漏监控**、**主动 Kill Switch + 中立节点随机抖动 IP 漂移看门狗**，以及 **一键更新与免 Python 便携版构建**。
+轻量、开源、可审计的 Windows 本地多账号隔离启动器（`v1.5.2`），为每个账号（`acc1` / `acc2` / `acc3`...）提供独立 **Mihomo 代理通道（默认 2 步直连静态住宅出口，可选第一跳中转加速）**、**Sandboxie-Plus WFP 内核级 Fail-Closed 沙盒硬隔离**、**Chromium 原生 CDP 引擎级零首屏竞态时区/语言覆写**、**Claude Desktop 本机时区硬性门禁（GUI + CLI 同步）**、**Win32 原生 `iphlpapi.dll` 零 fork 防漏监控**、**主动 Kill Switch + 中立节点随机抖动 IP 漂移看门狗**，以及 **一键更新与免 Python 便携版构建**。
 
-## 核心亮点（v1.5.1）
+## 核心亮点（v1.5.2）
 
 - **默认 2 步直连 & 可选中转 (`clash_import.py`, `mihomo.py`, `ui/`)**：新建账号默认 2 步直连静态住宅出口，支持按需展开「+ 添加第一跳中转」；支持从 Clash Verge Rev 脱敏导入任意主流协议节点，内置并发出口纯净度体检与逐跳故障中文诊断。
 - **Sandboxie-Plus WFP 内核级 Fail-Closed 硬隔离 (`sandboxie.py`, `launchers.py`)**：启动前校验 `SbieDrv`/`SbieSvc` 驱动健康、`[GlobalSettings] NetworkEnableWFP=y` 与严格全量 `NetworkAccess` 白名单，启动后反查 `Start.exe /listpids` 核验目标进程入笼（失败即中止启动）；`ClosedFilePath` 阻断宿主机浏览器、`.claude` / `.claude.json`、`.ssh`、`config/`、`runtime/mihomo/`、`runtime/state/`、`runtime/archives/` 与其他账号 Profile 读访问；常亮 4px 账号专属色边框。
-- **Chromium 原生 CDP 零首屏竞态时区/语言覆写 (`cdp_guard.py`)**：启动浏览器先开 `about:blank`，通过专属本地回环源端口段完成 `Emulation.setTimezoneOverride` / `setLocaleOverride` 确认后再自动跳转 `claude.ai`，**绝不发送 `Runtime.enable`**；CLI 模式自动拉起脱离父进程的独立后台守护，退出终端不回退时区。
-- **防反爬自伤的出口看门狗 & 禁区门禁 (`verifier.py`, `monitor.py`)**：后台 IP 漂移看门狗强制仅请求中立节点（`1.1.1.1/cdn-cgi/trace` / `www.cloudflare.com/cdn-cgi/trace`）并带 ±25% 随机抖动，绝不周期轮询 `claude.ai` 或携带自定义脚本 UA；`claude.ai` HTTP 403 与不支持地区（`CN/HK/RU` 等）自动拦截启动。
+- **Chromium 原生 CDP 零首屏竞态时区/语言覆写 (`cdp_guard.py`)**：启动浏览器先开 `about:blank`，通过专属本地回环源端口段完成 `Emulation.setTimezoneOverride` / `setLocaleOverride` 确认后再自动跳转 `claude.ai`，**绝不发送 `Runtime.enable`**，支持断线自动重连；CLI 模式自动拉起脱离父进程的独立后台守护，退出终端不回退时区。
+- **防反爬自伤的出口看门狗 & 禁区门禁 (`verifier.py`, `monitor.py`)**：后台 IP 漂移看门狗强制仅请求中立节点（`1.1.1.1/cdn-cgi/trace` / `www.cloudflare.com/cdn-cgi/trace`）并带 ±25% 随机抖动，绝不周期轮询 `claude.ai` 或携带自定义脚本 UA；不支持地区（`CN/HK/RU` 等）自动拦截启动，手动体检时精准识别 `claude.ai` HTTP 403 拦截状态。
 - **Win32 原生低开销监控 & 托盘自适应降频 (`monitor.py`, `gui.py`)**：Windows 直接调用 `iphlpapi.dll` 采集全量 TCP/UDP 连接（较 `netstat` 提速 6.6×、零子进程 fork），配合后端状态去重与前端分区域 Diff，支持托盘最小化低内存常驻与 3s/10s/25s 自适应降频。
 - **Claude Desktop 时区硬门禁 & 便携版支持 (`cli.py`, `gui.py`, `scripts/build_portable.ps1`)**：GUI 与 CLI 同步拦截本机系统时区不匹配的 Claude Desktop 启动，支持 UAC 一键切换/恢复北京时区；支持一键构建免 Python 便携版与 Git/ZIP 双模式安全更新。
 

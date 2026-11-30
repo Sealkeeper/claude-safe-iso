@@ -568,6 +568,7 @@ def build_claude_code_docker_spec(
     ]
     if account.strict_ip_lock and account.expected_exit_ips:
         env_pairs.append(("CLAUDE_ISO_EXPECTED_IP", account.expected_exit_ips[0]))
+        env_pairs.append(("CLAUDE_ISO_EXPECTED_IPS", ",".join(account.expected_exit_ips)))
 
     for key, val in env_pairs:
         cmd.extend(["-e", f"{key}={val}"])
@@ -645,12 +646,13 @@ def build_claude_code_wsl_spec(
 
     ip_guard = ""
     if account.strict_ip_lock and account.expected_exit_ips:
-        expected_ip = shlex.quote(account.expected_exit_ips[0])
+        expected_csv = ",".join(account.expected_exit_ips)
+        expected_quoted = shlex.quote(f",{expected_csv},")
         ip_guard = (
             'ACTUAL_IP="$(curl -fsS --max-time 10 --proxy "$HTTPS_PROXY" '
             'https://www.cloudflare.com/cdn-cgi/trace | awk -F= \'$1=="ip"{print $2}\' | tr -d \'\\r\')"; '
-            f'if [ "$ACTUAL_IP" != {expected_ip} ]; then '
-            f'echo "[claude-iso] WSL2 出口 IP ($ACTUAL_IP) 与锁死 IP ({account.expected_exit_ips[0]}) 不一致，拒绝启动。" >&2; exit 4; fi; '
+            f'case {expected_quoted} in *,"$ACTUAL_IP",*) ;; *) '
+            f'echo "[claude-iso] WSL2 出口 IP ($ACTUAL_IP) 与锁死 IP ({expected_csv}) 不一致，拒绝启动。" >&2; exit 4 ;; esac; '
         )
 
     claude_cmd = " ".join(["claude", *(shlex.quote(a) for a in (extra_args or []))])

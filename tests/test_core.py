@@ -1588,14 +1588,15 @@ class V11UxUpgradeTests(unittest.TestCase):
             prof_file.parent.mkdir(parents=True, exist_ok=True)
             prof_file.write_text("MUST-SURVIVE-COOKIES", encoding="utf-8")
 
-            # 写入一个损坏的 ZIP 备份
+            # 写入一个损坏的 ZIP 备份（采用合法时间戳文件名以确保走到 ZIP 损坏校验分支）
             arch_dir = app_cfg.global_cfg.runtime_dir / "archives"
             arch_dir.mkdir(parents=True, exist_ok=True)
-            bad_zip = arch_dir / "acc1-corrupt.zip"
+            bad_zip = arch_dir / "acc1-20261130-120000.zip"
             bad_zip.write_bytes(b"PK\x03\x04NOT_A_VALID_ZIP_PAYLOAD")
 
-            with self.assertRaises(ConfigError):
-                restore_profile_archive(acc1, app_cfg.global_cfg, store, "acc1-corrupt.zip")
+            with self.assertRaises(ConfigError) as ctx:
+                restore_profile_archive(acc1, app_cfg.global_cfg, store, "acc1-20261130-120000.zip")
+            self.assertIn("已损坏", str(ctx.exception))
 
             # 原浏览器数据 100% 完好无损
             self.assertTrue(prof_file.is_file())
@@ -2481,6 +2482,83 @@ class V11UxUpgradeTests(unittest.TestCase):
             self.assertEqual(emitted_ticks, ["23:00:04", "23:00:07"])
             bridge.shutdown()
             app.processEvents()
+
+    def test_v152_archive_prefix_isolation_duplicate_ip_frozen_updater_and_multi_ip(self) -> None:
+        import sys
+        import zipfile
+        from unittest.mock import patch
+
+        from claude_iso.profile_ops import list_profile_archives, restore_profile_archive
+        from claude_iso.updater import perform_one_click_update
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg_path, sec_path = _write_sample_project(tmp)
+            app_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            acc1 = app_cfg.get_account("acc1")
+            store = StateStore(app_cfg.global_cfg.runtime_dir)
+
+            # 1) 归档严格归属：acc1 绝不可列出或恢复 acc1-test 的归档包
+            arch_dir = app_cfg.global_cfg.runtime_dir / "archives"
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            own_zip = arch_dir / "acc1-20261130-110000.zip"
+            other_zip = arch_dir / "acc1-test-20261130-110001.zip"
+            for zp, content in ((own_zip, "own"), (other_zip, "other")):
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr("chrome/Default/Cookies", content)
+
+            acc1_archives = list_profile_archives("acc1", app_cfg.global_cfg)
+            self.assertEqual([a["name"] for a in acc1_archives], ["acc1-20261130-110000.zip"])
+            with self.assertRaises(ConfigError) as ctx_arch:
+                restore_profile_archive(acc1, app_cfg.global_cfg, store, "acc1-test-20261130-110001.zip")
+            self.assertIn("不属于账号 acc1", str(ctx_arch.exception))
+
+            # 2) 跨账号重复真实出口 IP 强拦截；同 /24 不同 IP 给出告警；占位网段允许复用
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            raw["accounts"]["acc1"]["expected_exit_ip"] = "45.67.89.10"
+            raw["accounts"]["acc2"]["expected_exit_ip"] = "45.67.89.10"
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            with self.assertRaises(ConfigError) as ctx_ip:
+                load_config(config_path=cfg_path, secrets_path=sec_path)
+            self.assertIn("出口 IP 冲突", str(ctx_ip.exception))
+
+            raw["accounts"]["acc2"]["expected_exit_ip"] = "45.67.89.20"
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            same_subnet_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            self.assertTrue(any("/24" in w for w in same_subnet_cfg.warnings))
+
+            # 3) Docker 与 WSL2 传递完整多 IP 锁集合
+            raw["accounts"]["acc1"]["expected_exit_ip"] = ["45.67.89.10", "45.67.90.11"]
+            raw["accounts"]["acc2"]["expected_exit_ip"] = ["45.67.91.20", "45.67.92.21"]
+            cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            multi_cfg = load_config(config_path=cfg_path, secrets_path=sec_path)
+            dk_spec = build_claude_code_docker_spec(multi_cfg.get_account("acc1"), multi_cfg.global_cfg, dry_run=True)
+            self.assertIn("CLAUDE_ISO_EXPECTED_IPS=45.67.89.10,45.67.90.11", " ".join(dk_spec.command))
+            wsl_spec = build_claude_code_wsl_spec(multi_cfg.get_account("acc2"), multi_cfg.global_cfg, dry_run=True)
+            self.assertIn(",45.67.91.20,45.67.92.21,", " ".join(wsl_spec.command))
+
+            # 4) 冻结便携版更新器绝不覆盖源码假成功，应明确返回 is_frozen=True 并引导 Releases
+            fake_info = {
+                "ok": True,
+                "has_update": True,
+                "mode": "archive",
+                "repo": "Sealkeeper/claude-safe-iso",
+                "current_version": "1.5.1",
+                "latest_version": "1.5.2",
+                "current_commit": "",
+                "latest_commit": "",
+                "release_url": "https://github.com/Sealkeeper/claude-safe-iso/releases/tag/v1.5.2",
+                "download_url": "https://example.invalid/src.zip",
+                "message": "new version",
+            }
+            with patch("claude_iso.updater.check_for_updates", return_value=fake_info), patch.object(
+                sys, "frozen", True, create=True
+            ):
+                upd_res = perform_one_click_update(base_dir=tmp)
+            self.assertFalse(upd_res["ok"])
+            self.assertFalse(upd_res["updated"])
+            self.assertTrue(upd_res.get("is_frozen"))
+            self.assertIn("GitHub Releases", upd_res["message"])
 
 
 if __name__ == "__main__":

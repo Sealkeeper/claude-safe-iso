@@ -355,6 +355,26 @@ def perform_one_click_update(
             "message": info["message"],
         }
 
+    # PyInstaller 冻结便携版：字节码固化在 EXE 内，源码覆盖不会生效，直接引导下载新版便携包
+    if getattr(sys, "frozen", False):
+        rel_url = str(info.get("release_url") or f"https://github.com/{info.get('repo') or DEFAULT_GITHUB_REPO}/releases")
+        return {
+            "ok": False,
+            "updated": False,
+            "mode": "portable_frozen",
+            "is_frozen": True,
+            "old_version": old_ver,
+            "new_version": str(info.get("latest_version") or old_ver),
+            "release_url": rel_url,
+            "pip_updated": False,
+            "needs_restart": False,
+            "message": (
+                f"检测到新版本 v{info.get('latest_version') or ''}：当前为免 Python 便携版 EXE，"
+                f"无法通过覆盖源码热更新，请前往 GitHub Releases 下载最新便携版压缩包替换程序目录"
+                f"（保留原 config/ 与 runtime/）：{rel_url}"
+            ),
+        }
+
     if info["mode"] == "git":
         if info["local_dirty"]:
             raise LauncherError(

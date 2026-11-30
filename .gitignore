@@ -6,6 +6,8 @@ config/*.secret.*
 
 # 运行时生成数据、隔离 Profile、Mihomo 配置、PID 与日志
 runtime/
+build/
+dist/
 bin/mihomo.exe
 bin/*.exe
 *.log
